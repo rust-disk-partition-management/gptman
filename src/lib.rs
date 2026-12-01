@@ -1741,7 +1741,11 @@ impl GPT {
         W: Write + Seek + ?Sized,
     {
         check_sector_size(sector_size)?;
-        let size = writer.seek(SeekFrom::End(0))? / sector_size - 1;
+        let size = writer.seek(SeekFrom::End(0))?;
+        if size < sector_size {
+            return Err(Error::NoSpaceLeft);
+        }
+        let size = size / sector_size - 1;
         writer.seek(SeekFrom::Start(446))?;
         // partition 1
         if bootable {
