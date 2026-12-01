@@ -393,6 +393,19 @@ impl GPTHeader {
         self.update_partition_entry_array_crc32(partitions)?;
         self.update_crc32_checksum();
 
+        // fill entire header sector with zeros. We are already overwriting
+        // the GPT header so there is nothing to lose.
+        // This is because the writer stream is not guaranteed to have the
+        // full sector already available (e.g. a new file).
+        let zeros = vec![0u8; sector_size.try_into().unwrap()];
+        writer.seek(SeekFrom::Start(
+            self.primary_lba
+                .checked_mul(sector_size)
+                .ok_or(Error::Overflow)?,
+        ))?;
+        writer.write_all(&zeros)?;
+
+        // write header
         writer.seek(SeekFrom::Start(
             self.primary_lba
                 .checked_mul(sector_size)
@@ -1651,30 +1664,30 @@ mod test {
         ));
     }
 
+    fn do_find_backup(path: &str, ss: u64) {
+        let mut cur = io::Cursor::new(fs::read(path).unwrap());
+        let mut gpt = GPT::read_from(&mut cur, ss).unwrap();
+        assert_eq!(gpt.header.partition_entry_lba, 2);
+        gpt.header.crc32_checksum = 1;
+        cur.seek(SeekFrom::Start(gpt.sector_size)).unwrap();
+        cur.write_all(&gpt.header.to_bytes()).unwrap();
+        let maybe_gpt = GPT::read_from(&mut cur, gpt.sector_size);
+        assert!(maybe_gpt.is_ok());
+        let gpt = maybe_gpt.unwrap();
+        let end = cur.seek(SeekFrom::End(0)).unwrap() / gpt.sector_size - 1;
+        assert_eq!(gpt.header.primary_lba, end);
+        assert_eq!(gpt.header.backup_lba, 1);
+        assert_eq!(
+            gpt.header.partition_entry_lba,
+            gpt.header.last_usable_lba + 1
+        );
+        assert!(GPT::find_from(&mut cur).is_ok());
+    }
+
     #[test]
     fn find_backup() {
-        fn test(path: &str, ss: u64) {
-            let mut cur = io::Cursor::new(fs::read(path).unwrap());
-            let mut gpt = GPT::read_from(&mut cur, ss).unwrap();
-            assert_eq!(gpt.header.partition_entry_lba, 2);
-            gpt.header.crc32_checksum = 1;
-            cur.seek(SeekFrom::Start(gpt.sector_size)).unwrap();
-            cur.write_all(&gpt.header.to_bytes()).unwrap();
-            let maybe_gpt = GPT::read_from(&mut cur, gpt.sector_size);
-            assert!(maybe_gpt.is_ok());
-            let gpt = maybe_gpt.unwrap();
-            let end = cur.seek(SeekFrom::End(0)).unwrap() / gpt.sector_size - 1;
-            assert_eq!(gpt.header.primary_lba, end);
-            assert_eq!(gpt.header.backup_lba, 1);
-            assert_eq!(
-                gpt.header.partition_entry_lba,
-                gpt.header.last_usable_lba + 1
-            );
-            assert!(GPT::find_from(&mut cur).is_ok());
-        }
-
-        test(DISK1, 512);
-        test(DISK2, 4096);
+        do_find_backup(DISK1, 512);
+        do_find_backup(DISK2, 4096);
     }
 
     #[test]
@@ -2497,6 +2510,30 @@ mod test {
 
         test(DISK1, 512);
         test(DISK2, 4096);
+    }
+
+    #[test]
+    fn write_to_new_file() {
+        let mut disk1 = fs::File::open(DISK1).unwrap();
+        let mut gpt = GPT::read_from(&mut disk1, 512).unwrap();
+
+        const OUTFILE: &str = "tests/fixtures/disk1_copy.img";
+        let mut outfile = fs::File::create(OUTFILE).unwrap();
+        gpt.write_into(&mut outfile).unwrap();
+        drop(outfile);
+
+        let mut outfile = fs::File::open(OUTFILE).unwrap();
+        assert_eq!(
+            disk1.metadata().unwrap().len(),
+            outfile.metadata().unwrap().len()
+        );
+        let copygpt = GPT::read_from(&mut outfile, 512).unwrap();
+        assert_eq!(gpt, copygpt);
+
+        // check that backup matches primary
+        do_find_backup(OUTFILE, 512);
+
+        fs::remove_file(OUTFILE).unwrap();
     }
 }
 
