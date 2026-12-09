@@ -2415,19 +2415,6 @@ mod test {
     }
 
     #[test]
-    fn write_into_rejects_a_sector_size_of_zero() {
-        // NOTE: `next_multiple_of` divides by the sector size, so a zero one panicked in the
-        //       padding of `chunks` instead of returning an error.
-        let mut cur = io::Cursor::new(vec![0; 100 * 512]);
-        let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
-
-        match gpt.header.write_into(&mut cur, 0, &gpt.partitions.clone()) {
-            Err(Error::InvalidSectorSize(0)) => {}
-            x => panic!("unexpected result: {x:?}"),
-        }
-    }
-
-    #[test]
     fn invalid_sector_sizes_are_rejected() {
         // NOTE: every logical block size in use is a power of two of at least 512 bytes. Zero
         //       used to divide by zero, and the other values are sizes no device has.
@@ -2450,6 +2437,22 @@ mod test {
                 Err(Error::InvalidSectorSize(x)) if x == ss => {}
                 x => panic!("unexpected result for read_partitions with {ss}: {x:?}"),
             }
+
+            let mut gpt = GPT::read_from(&mut f, 512).unwrap();
+            gpt.sector_size = ss;
+            match gpt.get_partition_byte_range(1) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for get_partition_byte_range with {ss}: {x:?}"),
+            }
+
+            let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+            let partitions = gpt.partitions.clone();
+            let before = cur.get_ref().clone();
+            match gpt.header.write_into(&mut cur, ss, &partitions) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPTHeader::write_into with {ss}: {x:?}"),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
 
             let before = cur.get_ref().clone();
             match GPT::write_protective_mbr_into(&mut cur, ss) {
@@ -2480,7 +2483,8 @@ mod test {
     fn write_into_rejects_an_overflowing_lba() {
         // NOTE: the byte offsets used to be computed with a plain multiplication, which panics in
         //       debug and wraps in release: a wrapped offset silently writes the table somewhere
-        //       else on the disk instead of failing. `main` returned `Err(Overflow)` for both.
+        //       else on the disk instead of failing. The write path must return `Err(Overflow)`
+        //       before touching the disk.
         for (sector_size, lba) in [(512u64, u64::MAX / 2), (4096, 1u64 << 53)] {
             let mut cur = io::Cursor::new(vec![0; 100 * 512]);
             let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
