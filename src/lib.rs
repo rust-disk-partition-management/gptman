@@ -1014,7 +1014,9 @@ impl GPT {
     /// The field `last_usable_lba` on the header is not updated to reflect the actual size of the
     /// disk. You must do this yourself by calling `update_from`.
     ///
-    /// Only whole sectors are read, starting at a sector boundary.
+    /// Only whole sectors are read, starting at a sector boundary. Do not wrap a device that
+    /// refuses partial reads in a [`std::io::BufReader`]: it reads 8 KiB from wherever the last
+    /// seek landed, which need not be a sector boundary.
     ///
     /// # Errors
     ///
@@ -1097,6 +1099,9 @@ impl GPT {
     /// error is not hidden behind a guess. If the second attempt found a GPT signature and failed
     /// for another reason, such as a corrupted checksum, that error describes the disk and is
     /// returned instead, because the I/O error at 512 only said that the sector size was wrong.
+    ///
+    /// A blank disk with sectors of 4096 bytes that refuses partial reads therefore returns an I/O
+    /// error and not [`Error::InvalidSignature`], since nothing tells it from a real I/O error.
     ///
     /// # Examples
     ///
