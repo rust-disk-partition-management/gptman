@@ -81,6 +81,10 @@ pub enum Error {
     PartitionNotFound,
     /// An arithmetic operation overflowed.
     Overflow,
+    /// The sector size is not a power of two of at least 512 bytes.
+    ///
+    /// The argument is the sector size (in bytes) that was given.
+    InvalidSectorSize(u64),
 }
 
 impl core::fmt::Display for Error {
@@ -125,6 +129,7 @@ impl core::fmt::Display for Error {
             Error::UnusedPartition => f.write_str("unused partition"),
             Error::PartitionNotFound => f.write_str("partition not found"),
             Error::Overflow => f.write_str("an arithmetic operation overflowed"),
+            Error::InvalidSectorSize(size) => write!(f, "invalid sector size: {size}"),
         }
     }
 }
@@ -185,6 +190,11 @@ pub struct GPTHeader {
 
 impl GPTHeader {
     /// Make a new GPT header based on a reader. (This operation does not write anything to disk!)
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
     pub fn new_from<R>(reader: &mut R, sector_size: u64, disk_guid: [u8; 16]) -> Result<GPTHeader>
     where
         R: Read + Seek,
@@ -314,8 +324,13 @@ impl GPTHeader {
     /// Read and validate the partition entry array that belongs to this header.
     ///
     /// Seeks the reader to the array with `partition_entry_lba` and `sector_size`, reads the
-    /// entries a sector at a time (one entry at a time when a sector is smaller than an entry),
-    /// then verifies `partition_entry_array_crc32` against the bytes read.
+    /// entries a sector at a time, then verifies `partition_entry_array_crc32` against the bytes
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
     pub fn read_partitions<R>(
         &self,
         reader: &mut R,
@@ -324,6 +339,7 @@ impl GPTHeader {
     where
         R: Read + Seek + ?Sized,
     {
+        let sector_size_bytes = check_sector_size(sector_size)?;
         self.check_partition_entry_array()?;
 
         reader.seek(SeekFrom::Start(
@@ -332,31 +348,26 @@ impl GPTHeader {
                 .ok_or(Error::Overflow)?,
         ))?;
 
-        // NOTE: the array is read and hashed a sector at a time, so it never has to be held in
-        //       memory as a whole: only the partitions themselves are kept. Reading a single
-        //       entry at a time instead would issue one read call per entry, which is 128 of them
-        //       for the usual table and three times slower on a real file. The buffer holds the
-        //       entries that make up a sector (a single entry when a sector is smaller than an
-        //       entry), or the whole array when that is smaller, so it stays bounded by the array
-        //       size rather than by the sector size the caller gives.
+        // NOTE: the array is read and hashed a sector at a time rather than in one read, so the
+        //       peak memory is the returned entries plus one sector instead of twice the array.
+        //       That matters on the small heaps of the `no_std` targets this crate is moving
+        //       toward, and a sector is also the unit a block device reads.
         const ENTRY_SIZE: usize = 128;
 
         let total = self.number_of_partition_entries as usize;
-        let entries_per_sector = (sector_size as usize / ENTRY_SIZE).max(1);
+        let entries_per_sector = sector_size_bytes / ENTRY_SIZE;
         let entries_per_read = entries_per_sector.min(total);
         let mut partitions = Vec::with_capacity(total);
         let mut crc = crc32::Crc32::new();
         let mut buf = vec![0; entries_per_read * ENTRY_SIZE];
-        let mut remaining = total;
-        while remaining > 0 {
-            let count = remaining.min(entries_per_read);
+        for start in (0..total).step_by(entries_per_sector) {
+            let count = (total - start).min(entries_per_sector);
             let len = count * ENTRY_SIZE;
             reader.read_exact(&mut buf[..len])?;
             crc.update(&buf[..len]);
             for bytes in buf[..len].chunks_exact(ENTRY_SIZE) {
                 partitions.push(GPTPartitionEntry::from_bytes(bytes.try_into().unwrap()));
             }
-            remaining -= count;
         }
 
         let sum = crc.finalize();
@@ -373,10 +384,22 @@ impl GPTHeader {
     /// Write the GPT header into a writer. This operation will update the CRC32 checksums of the
     /// current struct and seek to the location `primary_lba` before trying to write to disk.
     ///
+    /// # Implementation notes
+    ///
+    /// Only whole sectors are written: the partition entry array first (in a single write), then
+    /// the sector of the header. The bytes that follow the header in its sector and the ones that
+    /// follow the partition entry array in its last sector are reserved by UEFI and are zeroed.
+    ///
+    /// This function writes only one copy of the GPT and does not flush the writer. See
+    /// [`GPT::write_into`] to write both copies in a way that survives an interruption.
+    ///
     /// # Errors
     ///
     /// The header has to be one gptman can read back: a size of 92 bytes, a partition entry size
     /// of 128 bytes, and as many partition entries as `number_of_partition_entries`.
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
     pub fn write_into<W>(
         &mut self,
         writer: &mut W,
@@ -386,6 +409,18 @@ impl GPTHeader {
     where
         W: Write + Seek + ?Sized,
     {
+        let chunks = self.prepare(sector_size, partitions)?;
+        write_chunks(writer, &chunks)
+    }
+
+    // Checks that this copy of the GPT can be written, updates its CRC32 checksums and returns the
+    // chunks to write (see `chunks`). Nothing is written, so a caller writing several copies can
+    // prepare all of them before touching the disk.
+    fn prepare(
+        &mut self,
+        sector_size: u64,
+        partitions: &[GPTPartitionEntry],
+    ) -> Result<[(u64, Vec<u8>); 2]> {
         if self.header_size != 92 {
             return Err(Error::InvalidHeaderSize);
         }
@@ -393,27 +428,47 @@ impl GPTHeader {
         self.update_partition_entry_array_crc32(partitions)?;
         self.update_crc32_checksum();
 
-        writer.seek(SeekFrom::Start(
-            self.primary_lba
-                .checked_mul(sector_size)
-                .ok_or(Error::Overflow)?,
-        ))?;
-        writer.write_all(&self.to_bytes())?;
+        self.chunks(sector_size, partitions)
+    }
 
-        let array_offset = self
-            .partition_entry_lba
-            .checked_mul(sector_size)
-            .ok_or(Error::Overflow)?;
-        for (i, partition) in partitions.iter().enumerate() {
-            writer.seek(SeekFrom::Start(
-                array_offset
-                    .checked_add((i * 128) as u64)
-                    .ok_or(Error::Overflow)?,
-            ))?;
-            writer.write_all(&partition.to_bytes())?;
+    // Returns the data to write for this copy of the GPT as (offset in bytes, data), in the order
+    // it must be written: the partition entry array first, the header last. A copy is valid only
+    // once its header matches its partition entry array, so the header is what commits it.
+    fn chunks(
+        &self,
+        sector_size: u64,
+        partitions: &[GPTPartitionEntry],
+    ) -> Result<[(u64, Vec<u8>); 2]> {
+        // NOTE: a sector size of zero would divide by zero in `next_multiple_of` below, and one
+        //       smaller than the header would truncate it, and the caller of a raw
+        //       `GPTHeader::write_into` is free to pass either.
+        let sector_size_bytes = check_sector_size(sector_size)?;
+
+        let mut entries = Vec::with_capacity(
+            self.number_of_partition_entries as usize * self.size_of_partition_entry as usize,
+        );
+        for partition in &partitions[..self.number_of_partition_entries as usize] {
+            entries.extend_from_slice(&partition.to_bytes());
         }
+        entries.resize(entries.len().next_multiple_of(sector_size_bytes), 0);
 
-        Ok(())
+        let mut header = self.to_bytes().to_vec();
+        header.resize(sector_size_bytes, 0);
+
+        Ok([
+            (
+                self.partition_entry_lba
+                    .checked_mul(sector_size)
+                    .ok_or(Error::Overflow)?,
+                entries,
+            ),
+            (
+                self.primary_lba
+                    .checked_mul(sector_size)
+                    .ok_or(Error::Overflow)?,
+                header,
+            ),
+        ])
     }
 
     /// Generate the CRC32 checksum of the partition header only.
@@ -478,10 +533,16 @@ impl GPTHeader {
     /// Updates the header to match the disk the seeker is on, reading its size from the end of it.
     /// `first_usable_lba`, `last_usable_lba`, `primary_lba`, `backup_lba`, `partition_entry_lba`
     /// will be updated after this operation.
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
     pub fn update_from<S>(&mut self, seeker: &mut S, sector_size: u64) -> Result<()>
     where
         S: Seek + ?Sized,
     {
+        check_sector_size(sector_size)?;
         let partition_array_size = (u64::from(self.number_of_partition_entries)
             * u64::from(self.size_of_partition_entry)
             - 1)
@@ -520,6 +581,30 @@ impl GPTHeader {
     pub fn is_backup(&self) -> bool {
         !self.is_primary()
     }
+}
+
+// Checks that a sector size is one gptman supports, a power of two of at least 512 bytes, and
+// returns it as a `usize`. Every logical block size in use is one, and it guarantees that a sector
+// holds the 92 bytes of a header and a whole number of 128-byte partition entries.
+fn check_sector_size(sector_size: u64) -> Result<usize> {
+    if sector_size < 512 || !sector_size.is_power_of_two() {
+        return Err(Error::InvalidSectorSize(sector_size));
+    }
+
+    usize::try_from(sector_size).map_err(|_| Error::InvalidSectorSize(sector_size))
+}
+
+// Writes the chunks returned by `GPTHeader::prepare`, in order.
+fn write_chunks<W>(writer: &mut W, chunks: &[(u64, Vec<u8>)]) -> Result<()>
+where
+    W: Write + Seek + ?Sized,
+{
+    for (offset, data) in chunks {
+        writer.seek(SeekFrom::Start(*offset))?;
+        writer.write_all(data)?;
+    }
+
+    Ok(())
 }
 
 /// A partition's name.
@@ -887,6 +972,11 @@ pub struct GPT {
 impl GPT {
     /// Make a new GPT based on a reader. (This operation does not write anything to disk!)
     ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -923,6 +1013,11 @@ impl GPT {
     /// The field `last_usable_lba` on the header is not updated to reflect the actual size of the
     /// disk. You must do this yourself by calling `update_from`.
     ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -937,6 +1032,8 @@ impl GPT {
         R: Read + Seek + ?Sized,
     {
         use self::Error::*;
+
+        check_sector_size(sector_size)?;
 
         let primary: Result<(GPTHeader, Vec<GPTPartitionEntry>)> = (|| {
             reader.seek(SeekFrom::Start(sector_size))?;
@@ -1076,6 +1173,20 @@ impl GPT {
     ///
     /// Note that the checksums are re-calculated, thus updating the header.
     ///
+    /// # Durability
+    ///
+    /// The copy of the GPT that was not read (the backup one, most of the time) is written first,
+    /// then [`Write::flush`] is called on the writer, then the other copy is written and
+    /// [`Write::flush`] is called again. An interrupted write leaves at least one valid copy on
+    /// the disk, provided that flushing the writer makes everything that has been written so far
+    /// durable.
+    ///
+    /// <div class="warning">This is not the case of <code>std::fs::File</code>: its
+    /// <code>flush</code> does nothing. If the system crashes or loses power while writing to a
+    /// bare <code>File</code>, both copies can be partially written and the disk is left with no
+    /// valid partition table. Use <a href="#method.write_into_file"><code>write_into_file</code>
+    /// </a> to write to a file or to a block device.</div>
+    ///
     /// # Errors
     ///
     /// The partitions will be checked for consistency before being wrote to disk:
@@ -1084,6 +1195,9 @@ impl GPT {
     /// * the partitions must have positive size,
     /// * the partitions must not overlap,
     /// * the partitions must fit within the disk.
+    ///
+    /// The sector size (the `sector_size` field) has to be a power of two of at least 512 bytes,
+    /// or [`Error::InvalidSectorSize`] is returned.
     ///
     /// # Examples
     ///
@@ -1099,27 +1213,108 @@ impl GPT {
     /// gpt.write_into(&mut cur)
     ///     .expect("could not write GPT to disk");
     /// ```
-    pub fn write_into<W>(&mut self, mut writer: &mut W) -> Result<GPTHeader>
+    pub fn write_into<W>(&mut self, writer: &mut W) -> Result<GPTHeader>
     where
         W: Write + Seek + ?Sized,
+    {
+        self.write_into_with_barrier(writer, |writer| writer.flush())
+    }
+
+    /// Write the GPT to a file or to a block device. This function does the same as
+    /// [`Self::write_into`] but calls [`std::fs::File::sync_data`] after each copy of the GPT has
+    /// been written, so the first copy is on the disk before the second one is touched.
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    /// ```
+    /// let ss = 512;
+    /// # let mut f = tempfile::tempfile().unwrap();
+    /// # f.set_len(100 * ss).unwrap();
+    /// // let mut f = std::fs::OpenOptions::new().read(true).write(true).open("disk.img")?;
+    /// let mut gpt = gptman::GPT::new_from(&mut f, ss, [0xff; 16])
+    ///     .expect("could not make a partition table");
+    ///
+    /// gpt.write_into_file(&mut f)
+    ///     .expect("could not write GPT to disk");
+    /// ```
+    pub fn write_into_file(&mut self, file: &mut std::fs::File) -> Result<GPTHeader> {
+        self.write_into_with_barrier(file, |file| file.sync_data())
+    }
+
+    /// Write the GPT to a writer, like [`Self::write_into`], but let the caller decide how the
+    /// writes are made durable. This is the function to use if neither [`Self::write_into`] nor
+    /// [`Self::write_into_file`] do what your writer or your operating system needs.
+    ///
+    /// `barrier` is called exactly twice with the writer in argument: once after the first copy
+    /// of the GPT has been entirely written, and once after the second copy has been entirely
+    /// written. It must return only when everything that has been written so far is durable. If
+    /// it returns an error, the write is aborted and the error is returned.
+    ///
+    /// The copy of the GPT that was not read (the backup one, most of the time) is written first,
+    /// so the copy that is known to be valid stays untouched until the barrier has been passed.
+    ///
+    /// <div class="warning">The <code>flush</code> of <code>std::fs::File</code> does nothing,
+    /// it cannot be used as a barrier. Use <code>sync_data</code> or <code>sync_all</code>.</div>
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    /// ```
+    /// let ss = 512;
+    /// # let mut f = tempfile::tempfile().unwrap();
+    /// # f.set_len(100 * ss).unwrap();
+    /// // let mut f = std::fs::OpenOptions::new().read(true).write(true).open("disk.img")?;
+    /// let mut gpt = gptman::GPT::new_from(&mut f, ss, [0xff; 16])
+    ///     .expect("could not make a partition table");
+    ///
+    /// gpt.write_into_with_barrier(&mut f, |f| f.sync_all())
+    ///     .expect("could not write GPT to disk");
+    /// ```
+    pub fn write_into_with_barrier<W, F>(
+        &mut self,
+        mut writer: &mut W,
+        mut barrier: F,
+    ) -> Result<GPTHeader>
+    where
+        W: Write + Seek + ?Sized,
+        F: FnMut(&mut W) -> io::Result<()>,
     {
         self.check_partition_guids()?;
         self.check_partition_boundaries()?;
 
-        let mut backup = self.header.clone();
-        backup.primary_lba = self.header.backup_lba;
-        backup.backup_lba = self.header.primary_lba;
-        backup.partition_entry_lba = if self.header.partition_entry_lba == 2 {
+        let mut other = self.header.clone();
+        other.primary_lba = self.header.backup_lba;
+        other.backup_lba = self.header.primary_lba;
+        other.partition_entry_lba = if self.header.partition_entry_lba == 2 {
             self.header.last_usable_lba + 1
         } else {
             2
         };
 
-        self.header
-            .write_into(&mut writer, self.sector_size, &self.partitions)?;
-        backup.write_into(&mut writer, self.sector_size, &self.partitions)?;
+        // NOTE: the copy that has been read is known to be valid, the other one has never been
+        //       checked. The latter is written first so there is always a valid copy on the disk
+        //       if the write is interrupted.
+        //       Both copies are prepared before anything is written, so an error in either of
+        //       them leaves the disk untouched.
+        let other_chunks = other.prepare(self.sector_size, &self.partitions)?;
+        let read_chunks = self.header.prepare(self.sector_size, &self.partitions)?;
+        write_chunks(&mut writer, &other_chunks)?;
+        barrier(writer)?;
+        write_chunks(&mut writer, &read_chunks)?;
+        barrier(writer)?;
 
-        Ok(backup)
+        Ok(other)
     }
 
     /// Finds the partition where the given sector resides.
@@ -1340,6 +1535,9 @@ impl GPT {
     /// the partition is unused, or if the partition's `ending_lba` is less than its
     /// `starting_lba`.
     ///
+    /// The sector size (the `sector_size` field) has to be a power of two of at least 512 bytes,
+    /// or [`Error::InvalidSectorSize`] is returned.
+    ///
     /// # Examples
     ///
     /// ```
@@ -1363,6 +1561,7 @@ impl GPT {
         if partition_number == 0 || partition_number > self.header.number_of_partition_entries {
             return Err(Error::InvalidPartitionNumber(partition_number));
         }
+        check_sector_size(self.sector_size)?;
         let partition = &self[partition_number];
 
         let sector_range = partition.range()?;
@@ -1445,6 +1644,11 @@ impl GPT {
     /// starting at byte 446 and ending at byte 511. Any existing data will be overwritten.
     ///
     /// See also: [`Self::write_bootable_protective_mbr_into`].
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
     pub fn write_protective_mbr_into<W>(mut writer: &mut W, sector_size: u64) -> Result<()>
     where
         W: Write + Seek + ?Sized,
@@ -1462,6 +1666,11 @@ impl GPT {
     /// <div class="warning">Some systems will not consider a disk to be bootable in UEFI mode
     /// if the pMBR is marked as bootable, so this should only be used if booting on legacy BIOS
     /// systems is a requirement.</div>
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
     pub fn write_bootable_protective_mbr_into<W>(mut writer: &mut W, sector_size: u64) -> Result<()>
     where
         W: Write + Seek + ?Sized,
@@ -1477,6 +1686,7 @@ impl GPT {
     where
         W: Write + Seek + ?Sized,
     {
+        check_sector_size(sector_size)?;
         let size = writer.seek(SeekFrom::End(0))? / sector_size - 1;
         writer.seek(SeekFrom::Start(446))?;
         // partition 1
@@ -1960,6 +2170,395 @@ mod test {
         test(DISK2, 4096);
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum Op {
+        Write(u64, Vec<u8>),
+        Flush,
+    }
+
+    struct Recorder {
+        cur: io::Cursor<Vec<u8>>,
+        ops: Vec<Op>,
+    }
+
+    impl Recorder {
+        fn new(data: Vec<u8>) -> Recorder {
+            Recorder {
+                cur: io::Cursor::new(data),
+                ops: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let offset = self.cur.position();
+            let n = self.cur.write(buf)?;
+            self.ops.push(Op::Write(offset, buf[..n].to_vec()));
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.ops.push(Op::Flush);
+            Ok(())
+        }
+    }
+
+    impl Seek for Recorder {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.cur.seek(pos)
+        }
+    }
+
+    #[test]
+    fn write_whole_sectors_and_flush_after_each_copy() {
+        fn test(path: &str, ss: u64) {
+            let mut rec = Recorder::new(fs::read(path).unwrap());
+            let mut gpt = GPT::read_from(&mut rec.cur, ss).unwrap();
+            assert!(gpt.is_primary());
+            let backup = gpt.write_into(&mut rec).unwrap();
+
+            let offsets = rec
+                .ops
+                .iter()
+                .map(|op| match op {
+                    Op::Write(offset, data) => {
+                        assert_eq!(offset % ss, 0);
+                        assert_eq!(data.len() as u64 % ss, 0);
+                        Some(*offset)
+                    }
+                    Op::Flush => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                offsets,
+                vec![
+                    Some(backup.partition_entry_lba * ss),
+                    Some(backup.primary_lba * ss),
+                    None,
+                    Some(gpt.header.partition_entry_lba * ss),
+                    Some(gpt.header.primary_lba * ss),
+                    None,
+                ]
+            );
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn write_interrupted_leaves_a_valid_copy() {
+        fn test(path: &str, ss: u64, corrupt_backup: bool) {
+            let mut data = fs::read(path).unwrap();
+            if corrupt_backup {
+                // the backup copy is not checked when the primary copy can be read
+                let offset = data.len() - ss as usize;
+                data[offset] = 0;
+            }
+            let mut rec = Recorder::new(data.clone());
+            let mut gpt = GPT::read_from(&mut rec.cur, ss).unwrap();
+            assert!(gpt.is_primary());
+            let name = gpt[1].partition_name.to_string();
+            gpt[1].partition_name = "Bar".into();
+            gpt.write_into(&mut rec).unwrap();
+
+            let mut copies = Vec::new();
+            for op in rec.ops.iter() {
+                if let Op::Write(offset, buf) = op {
+                    let offset = *offset as usize;
+                    data[offset..offset + buf.len()].copy_from_slice(buf);
+                }
+                let gpt = GPT::read_from(&mut io::Cursor::new(&data), ss).unwrap();
+                copies.push((gpt.is_primary(), gpt[1].partition_name.to_string()));
+            }
+            assert_eq!(copies.first().unwrap(), &(true, name));
+            assert_eq!(copies.last().unwrap(), &(true, "Bar".to_string()));
+        }
+
+        test(DISK1, 512, false);
+        test(DISK1, 512, true);
+        test(DISK2, 4096, false);
+        test(DISK2, 4096, true);
+    }
+
+    #[test]
+    fn write_zeroes_reserved_bytes() {
+        fn test(path: &str, ss: u64) {
+            let len = fs::read(path).unwrap().len();
+            let mut cur = io::Cursor::new(vec![0xff; len]);
+            let mut gpt = GPT::read_from(&mut fs::File::open(path).unwrap(), ss).unwrap();
+            let backup = gpt.write_into(&mut cur).unwrap();
+
+            let data = cur.into_inner();
+            for header in [&gpt.header, &backup] {
+                let start = (header.primary_lba * ss) as usize;
+                assert_eq!(&data[start..start + 8], b"EFI PART");
+                assert!(data[start + 92..start + ss as usize]
+                    .iter()
+                    .all(|x| *x == 0));
+            }
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn write_zeroes_the_padding_after_the_entry_array() {
+        // NOTE: with the default 128 entries the array is 16 KiB, a whole number of sectors for
+        //       every power-of-two sector size up to 16 KiB, so `write_zeroes_reserved_bytes` never
+        //       sees a padded tail. With 130 entries the array has a padded tail at 512-byte
+        //       sectors. UEFI reserves those bytes and does not cover them with the entry array
+        //       CRC; gptman zeroes them like the reserved bytes after the header.
+        let ss = 512;
+        let mut cur = io::Cursor::new(vec![0xff; 200 * ss as usize]);
+        let mut gpt = GPT::new_from(&mut cur, ss, [0xff; 16]).unwrap();
+        while gpt.partitions.len() < 130 {
+            gpt.partitions.push(GPTPartitionEntry::empty());
+        }
+        gpt.header.number_of_partition_entries = 130;
+        // NOTE: the layout depends on the size of the array, recompute it like a caller would
+        gpt.header.update_from(&mut cur, ss).unwrap();
+        let backup = gpt.write_into(&mut cur).unwrap();
+
+        let data = cur.into_inner();
+        let len: usize = 130 * 128;
+        let padded = len.next_multiple_of(ss as usize);
+        assert!(
+            padded > len,
+            "the array has to have a padded tail to test it"
+        );
+        for lba in [gpt.header.partition_entry_lba, backup.partition_entry_lba] {
+            let start = (lba * ss) as usize;
+            assert!(data[start + len..start + padded].iter().all(|x| *x == 0));
+        }
+        // the primary copy is read on its own: `GPT::read_from` would fall back to the backup copy
+        // if the primary one were broken, and the test would pass without checking it
+        let mut cur = io::Cursor::new(&data);
+        cur.seek(SeekFrom::Start(ss)).unwrap();
+        let primary = GPTHeader::read_from(&mut cur).unwrap();
+        assert!(primary.read_partitions(&mut cur, ss).is_ok());
+
+        // the backup copy is whole too: its array does not run into its header
+        let last_lba = data.len() as u64 / ss - 1;
+        assert_eq!(backup.primary_lba, last_lba);
+        cur.seek(SeekFrom::Start(last_lba * ss)).unwrap();
+        let header = GPTHeader::read_from(&mut cur).unwrap();
+        assert_eq!(header.number_of_partition_entries, 130);
+        assert_eq!(header.partition_entry_lba, backup.partition_entry_lba);
+        assert!(header.read_partitions(&mut cur, ss).is_ok());
+    }
+
+    #[test]
+    fn write_with_barrier() {
+        fn test(path: &str, ss: u64) {
+            let mut rec = Recorder::new(fs::read(path).unwrap());
+            let mut gpt = GPT::read_from(&mut rec.cur, ss).unwrap();
+
+            // the barrier is called after each copy has been written, the writer is not flushed
+            let mut writes = Vec::new();
+            gpt.write_into_with_barrier(&mut rec, |rec| {
+                writes.push(rec.ops.len());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(writes, vec![2, 4]);
+            assert!(!rec.ops.contains(&Op::Flush));
+
+            // the copy that has been read is not touched if the first barrier fails
+            let mut rec = Recorder::new(fs::read(path).unwrap());
+            let err = gpt
+                .write_into_with_barrier(&mut rec, |_| Err(io::Error::other("barrier")))
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(_)));
+            assert_eq!(rec.ops.len(), 2);
+            assert!(rec
+                .ops
+                .iter()
+                .all(|op| matches!(op, Op::Write(offset, _) if *offset > 2 * ss)));
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn write_into_file() {
+        fn test(path: &str, ss: u64) {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            fs::copy(path, tmp.path()).unwrap();
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(tmp.path())
+                .unwrap();
+            let mut gpt = GPT::read_from(&mut f, ss).unwrap();
+            gpt[1].partition_name = "Bar".into();
+            let backup = gpt.write_into_file(&mut f).unwrap();
+            drop(f);
+
+            let mut f = fs::File::open(tmp.path()).unwrap();
+            let primary = GPT::read_from(&mut f, ss).unwrap();
+            assert_eq!(primary, gpt);
+            f.seek(SeekFrom::Start(backup.primary_lba * ss)).unwrap();
+            assert_eq!(GPTHeader::read_from(&mut f).unwrap(), backup);
+            assert_eq!(backup.read_partitions(&mut f, ss).unwrap()[0], gpt[1]);
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn invalid_sector_sizes_are_rejected() {
+        // NOTE: every logical block size in use is a power of two of at least 512 bytes. Zero
+        //       used to divide by zero, and the other values are sizes no device has.
+        for ss in [0u64, 256, 511, 513, 1536] {
+            let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+            match GPT::new_from(&mut cur, ss, [0xff; 16]) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for new_from with {ss}: {x:?}"),
+            }
+
+            match GPTHeader::new_from(&mut cur, ss, [0xff; 16]) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPTHeader::new_from with {ss}: {x:?}"),
+            }
+
+            let mut f = fs::File::open(DISK1).unwrap();
+            match GPT::read_from(&mut f, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for read_from with {ss}: {x:?}"),
+            }
+
+            f.seek(SeekFrom::Start(512)).unwrap();
+            let mut header = GPTHeader::read_from(&mut f).unwrap();
+            match header.read_partitions(&mut f, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for read_partitions with {ss}: {x:?}"),
+            }
+
+            match header.update_from(&mut f, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPTHeader::update_from with {ss}: {x:?}"),
+            }
+
+            let mut gpt = GPT::read_from(&mut f, 512).unwrap();
+            gpt.sector_size = ss;
+            match gpt.get_partition_byte_range(1) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for get_partition_byte_range with {ss}: {x:?}"),
+            }
+
+            let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+            let partitions = gpt.partitions.clone();
+            let before = cur.get_ref().clone();
+            match gpt.header.write_into(&mut cur, ss, &partitions) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPTHeader::write_into with {ss}: {x:?}"),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            let before = cur.get_ref().clone();
+            match GPT::write_protective_mbr_into(&mut cur, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for write_protective_mbr_into with {ss}: {x:?}"),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            match GPT::write_bootable_protective_mbr_into(&mut cur, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!(
+                    "unexpected result for write_bootable_protective_mbr_into with {ss}: {x:?}"
+                ),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            gpt.sector_size = ss;
+            match gpt.write_into(&mut cur) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPT::write_into with {ss}: {x:?}"),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            fs::write(tmp.path(), &before).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(tmp.path())
+                .unwrap();
+            match gpt.write_into_file(&mut file) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPT::write_into_file with {ss}: {x:?}"),
+            }
+            drop(file);
+            assert_eq!(
+                fs::read(tmp.path()).unwrap(),
+                before,
+                "the file was written to"
+            );
+        }
+    }
+
+    #[test]
+    fn gpt_write_into_rejects_a_sector_size_changed_after_construction() {
+        // NOTE: `sector_size` is a public field, so it has to be checked where it is used and not
+        //       only when the GPT is made.
+        let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+        let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+        gpt.sector_size = 0;
+
+        let before = cur.get_ref().clone();
+        match gpt.write_into(&mut cur) {
+            Err(Error::InvalidSectorSize(0)) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(cur.get_ref(), &before, "the disk was written to");
+    }
+
+    #[test]
+    fn write_into_rejects_an_overflowing_lba() {
+        // NOTE: the byte offsets used to be computed with a plain multiplication, which panics in
+        //       debug and wraps in release: a wrapped offset silently writes the table somewhere
+        //       else on the disk instead of failing. The write path must return `Err(Overflow)`
+        //       before touching the disk.
+        for (sector_size, lba) in [(512u64, u64::MAX / 2), (4096, 1u64 << 53)] {
+            let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+            let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+            gpt.header.partition_entry_lba = lba;
+            gpt.header.update_crc32_checksum();
+
+            let before = cur.get_ref().clone();
+            match gpt
+                .header
+                .write_into(&mut cur, sector_size, &gpt.partitions.clone())
+            {
+                Err(Error::Overflow) => {}
+                x => panic!("unexpected result for {sector_size}/{lba}: {x:?}"),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+        }
+    }
+
+    #[test]
+    fn gpt_write_into_validates_both_copies_before_writing() {
+        // NOTE: the backup copy used to be written, and the barrier passed, before the offsets of
+        //       the primary copy were computed: an overflowing primary LBA returned an error after
+        //       the disk had been changed.
+        let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+        let mut gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+        gpt.header.primary_lba = u64::MAX / 2;
+
+        let before = cur.get_ref().clone();
+        match gpt.write_into(&mut cur) {
+            Err(Error::Overflow) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(cur.get_ref(), &before, "the disk was written to");
+    }
+
     #[test]
     fn get_maximum_partition_size_on_empty_disk() {
         let mut gpt = GPT::find_from(&mut fs::File::open(DISK1).unwrap()).unwrap();
@@ -2390,7 +2989,7 @@ mod test {
     }
 
     #[test]
-    fn read_partitions_in_sectors_of_any_size() {
+    fn read_partitions_in_sectors_of_each_supported_size() {
         // NOTE: the array is read a sector at a time, so the last read is a partial one whenever
         //       the number of entries is not a multiple of the entries per sector.
         for (ss, count) in [
@@ -2400,7 +2999,7 @@ mod test {
             (4096, 128),      // 32 entries per sector, exact
             (4096, 33),       // 32 entries per sector, 1 left over
             (512, 256),       // twice the usual table, 64 reads
-            (96, 8),          // a sector smaller than an entry
+            (2048, 130),      // 16 entries per sector, 2 left over
         ] {
             let entry = GPTPartitionEntry {
                 attribute_bits: 0,
