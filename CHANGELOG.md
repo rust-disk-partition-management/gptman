@@ -40,6 +40,8 @@ Fixed:
 - The test module tripped `clippy::precedence` on an expression that shifted before it masked, which the lint job of the MSRV build reports as an error. The expression sat in a loop sampling code units that the exhaustive test below it already covers, so the loop went with it (#150)
 - Test that a partition name whose bytes after the null terminator hold garbage survives a rewrite, which is the case parted and GParted produce when they rename a partition, and the one issue #142 was about (#150)
 - Fix `GPT::write_into` possibly leaving the disk with no valid partition table if the write is interrupted: the copy of the GPT that was not read is now written first and the writer is flushed after each copy (#137)
+- Read whole sectors only: `GPT::read_from` and `GPT::find_from` read the whole sector of the GPT header, and `GPTHeader::read_partitions` reads the last sector of the partition entry array whole even when the array ends before it, so they work on devices that refuse to read partial sectors (#148)
+- `GPT::find_from` now also tries a sector size of 4096 when reading with a sector size of 512 fails only with I/O errors, as it does on a disk with 4096-byte sectors that refuses partial sector reads, and returns the error of the first attempt if the second finds no GPT or fails with I/O errors too, or the error of the second if it found a damaged GPT (#148)
 
 ## v3.1.1 (2026-04-28)
 
