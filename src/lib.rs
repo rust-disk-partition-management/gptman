@@ -1297,10 +1297,10 @@ impl GPT {
         self.check_partition_guids()?;
         self.check_partition_boundaries()?;
 
-        let mut backup = self.header.clone();
-        backup.primary_lba = self.header.backup_lba;
-        backup.backup_lba = self.header.primary_lba;
-        backup.partition_entry_lba = if self.header.partition_entry_lba == 2 {
+        let mut other = self.header.clone();
+        other.primary_lba = self.header.backup_lba;
+        other.backup_lba = self.header.primary_lba;
+        other.partition_entry_lba = if self.header.partition_entry_lba == 2 {
             self.header.last_usable_lba + 1
         } else {
             2
@@ -1311,14 +1311,14 @@ impl GPT {
         //       if the write is interrupted.
         //       Both copies are prepared before anything is written, so an error in either of
         //       them leaves the disk untouched.
-        let backup_chunks = backup.prepare(self.sector_size, &self.partitions)?;
-        let primary_chunks = self.header.prepare(self.sector_size, &self.partitions)?;
-        write_chunks(&mut writer, &backup_chunks)?;
+        let other_chunks = other.prepare(self.sector_size, &self.partitions)?;
+        let read_chunks = self.header.prepare(self.sector_size, &self.partitions)?;
+        write_chunks(&mut writer, &other_chunks)?;
         barrier(writer)?;
-        write_chunks(&mut writer, &primary_chunks)?;
+        write_chunks(&mut writer, &read_chunks)?;
         barrier(writer)?;
 
-        Ok(backup)
+        Ok(other)
     }
 
     /// Finds the partition where the given sector resides.
