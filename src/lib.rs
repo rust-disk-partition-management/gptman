@@ -134,26 +134,6 @@ impl core::error::Error for Error {
     }
 }
 
-/// Picks, of the errors met reading the primary and the backup GPT, the one that describes the
-/// disk: a damaged GPT over an I/O error, an I/O error over an absent GPT. The primary wins ties.
-fn more_descriptive_read_error(primary_err: Error, backup_err: Error) -> Error {
-    fn rank(err: &Error) -> u8 {
-        match err {
-            Error::InvalidSignature => 0,
-            Error::Io(_) => 1,
-            // Every other error a read can meet comes from header fields or checksums that cannot
-            // be right, so a GPT is there but damaged. A variant added for a failure of the
-            // device rather than of its content belongs with `Io`.
-            _ => 2,
-        }
-    }
-    if rank(&primary_err) >= rank(&backup_err) {
-        primary_err
-    } else {
-        backup_err
-    }
-}
-
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Error {
         Error::Io(err)
@@ -1092,7 +1072,26 @@ impl GPT {
                 // The device is shorter than a sector, so there is no GPT on it. Ranking would
                 // return the primary's I/O error for its short read instead.
                 Ok(None) => Err(InvalidSignature),
-                Err(backup_err) => Err(more_descriptive_read_error(primary_err, backup_err)),
+                Err(backup_err) => {
+                    // Neither copy could be read: a damaged GPT says more than an I/O error, and
+                    // an I/O error more than an absent GPT. The primary copy wins ties.
+                    fn rank(err: &Error) -> u8 {
+                        match err {
+                            InvalidSignature => 0,
+                            Io(_) => 1,
+                            // Every other error a read can meet comes from header fields or
+                            // checksums that cannot be right, so a GPT is there but damaged. A
+                            // variant added for a failure of the device rather than of its
+                            // content belongs with `Io`.
+                            _ => 2,
+                        }
+                    }
+                    Err(if rank(&primary_err) >= rank(&backup_err) {
+                        primary_err
+                    } else {
+                        backup_err
+                    })
+                }
             }
         })?;
 
