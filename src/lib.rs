@@ -348,12 +348,10 @@ impl GPTHeader {
                 .ok_or(Error::Overflow)?,
         ))?;
 
-        // NOTE: the array is read and hashed a sector at a time, so it never has to be held in
-        //       memory as a whole: only the partitions themselves are kept. Reading a single
-        //       entry at a time instead would issue one read call per entry, which is 128 of them
-        //       for the usual table and three times slower on a real file. The buffer holds the
-        //       entries that make up a sector, or the whole array when that is smaller, so it stays
-        //       bounded by the array size rather than by the sector size the caller gives.
+        // NOTE: the array is read and hashed a sector at a time rather than in one read, so the
+        //       peak memory is the returned entries plus one sector instead of twice the array.
+        //       That matters on the small heaps of the `no_std` targets this crate is moving
+        //       toward, and a sector is also the unit a block device reads.
         const ENTRY_SIZE: usize = 128;
 
         let total = self.number_of_partition_entries as usize;
@@ -362,16 +360,14 @@ impl GPTHeader {
         let mut partitions = Vec::with_capacity(total);
         let mut crc = crc32::Crc32::new();
         let mut buf = vec![0; entries_per_read * ENTRY_SIZE];
-        let mut remaining = total;
-        while remaining > 0 {
-            let count = remaining.min(entries_per_read);
+        for start in (0..total).step_by(entries_per_sector) {
+            let count = (total - start).min(entries_per_sector);
             let len = count * ENTRY_SIZE;
             reader.read_exact(&mut buf[..len])?;
             crc.update(&buf[..len]);
             for bytes in buf[..len].chunks_exact(ENTRY_SIZE) {
                 partitions.push(GPTPartitionEntry::from_bytes(bytes.try_into().unwrap()));
             }
-            remaining -= count;
         }
 
         let sum = crc.finalize();
