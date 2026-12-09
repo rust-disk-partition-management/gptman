@@ -2089,6 +2089,19 @@ mod test {
         let err = GPT::read_from(&mut reader, 512).unwrap_err();
         assert_eq!(checksum_error(err), backup_err);
 
+        // an I/O error over an absent copy
+        let mut data = disk.clone();
+        data[primary..primary + 512].fill(0);
+        let mut reader = Faulty {
+            cur: io::Cursor::new(data),
+            refuse_seek_end: false,
+            refuse_reads: backup as u64..len as u64,
+        };
+        assert!(matches!(
+            GPT::read_from(&mut reader, 512).unwrap_err(),
+            Error::Io(_)
+        ));
+
         // the seeks to the backup are ranked too
         let mut data = disk.clone();
         data[primary + 16] ^= 0xff;
