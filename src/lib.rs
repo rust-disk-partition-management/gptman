@@ -1237,23 +1237,15 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
-    /// # let path = std::env::temp_dir().join("gptman-doctest-write_into_file.img");
     /// let ss = 512;
-    /// let mut f = std::fs::OpenOptions::new()
-    ///     .read(true)
-    ///     .write(true)
-    /// #   .create(true)
-    /// #   .truncate(true)
-    ///     .open(&path)
-    ///     .expect("could not open disk");
+    /// # let mut f = tempfile::tempfile().unwrap();
     /// # f.set_len(100 * ss).unwrap();
+    /// // let mut f = std::fs::OpenOptions::new().read(true).write(true).open("disk.img")?;
     /// let mut gpt = gptman::GPT::new_from(&mut f, ss, [0xff; 16])
     ///     .expect("could not make a partition table");
     ///
     /// gpt.write_into_file(&mut f)
     ///     .expect("could not write GPT to disk");
-    /// # drop(f);
-    /// # std::fs::remove_file(&path).unwrap();
     /// ```
     pub fn write_into_file(&mut self, file: &mut std::fs::File) -> Result<GPTHeader> {
         self.write_into_with_barrier(file, |file| file.sync_data())
@@ -1283,23 +1275,15 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
-    /// # let path = std::env::temp_dir().join("gptman-doctest-write_into_with_barrier.img");
     /// let ss = 512;
-    /// let mut f = std::fs::OpenOptions::new()
-    ///     .read(true)
-    ///     .write(true)
-    /// #   .create(true)
-    /// #   .truncate(true)
-    ///     .open(&path)
-    ///     .expect("could not open disk");
+    /// # let mut f = tempfile::tempfile().unwrap();
     /// # f.set_len(100 * ss).unwrap();
+    /// // let mut f = std::fs::OpenOptions::new().read(true).write(true).open("disk.img")?;
     /// let mut gpt = gptman::GPT::new_from(&mut f, ss, [0xff; 16])
     ///     .expect("could not make a partition table");
     ///
     /// gpt.write_into_with_barrier(&mut f, |f| f.sync_all())
     ///     .expect("could not write GPT to disk");
-    /// # drop(f);
-    /// # std::fs::remove_file(&path).unwrap();
     /// ```
     pub fn write_into_with_barrier<W, F>(
         &mut self,
@@ -2406,30 +2390,24 @@ mod test {
     #[test]
     fn write_into_file() {
         fn test(path: &str, ss: u64) {
-            let tmp = std::env::temp_dir().join(format!(
-                "gptman-test-write_into_file-{}-{}.img",
-                std::process::id(),
-                ss
-            ));
-            fs::copy(path, &tmp).unwrap();
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            fs::copy(path, tmp.path()).unwrap();
             let mut f = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(&tmp)
+                .open(tmp.path())
                 .unwrap();
             let mut gpt = GPT::read_from(&mut f, ss).unwrap();
             gpt[1].partition_name = "Bar".into();
             let backup = gpt.write_into_file(&mut f).unwrap();
             drop(f);
 
-            let mut f = fs::File::open(&tmp).unwrap();
+            let mut f = fs::File::open(tmp.path()).unwrap();
             let primary = GPT::read_from(&mut f, ss).unwrap();
             assert_eq!(primary, gpt);
             f.seek(SeekFrom::Start(backup.primary_lba * ss)).unwrap();
             assert_eq!(GPTHeader::read_from(&mut f).unwrap(), backup);
             assert_eq!(backup.read_partitions(&mut f, ss).unwrap()[0], gpt[1]);
-            drop(f);
-            fs::remove_file(&tmp).unwrap();
         }
 
         test(DISK1, 512);
