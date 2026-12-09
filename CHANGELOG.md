@@ -4,7 +4,7 @@
 
 Breaking changes:
 
-- Remove `Error::ReadError`: when neither the primary nor the backup GPT can be read, `GPT::read_from` and `GPT::find_from` now return the one error that describes the disk: a damaged GPT over an I/O error, an I/O error over `Error::InvalidSignature`, and the primary copy's error over the backup's when the two are of the same kind
+- Remove `Error::ReadError`: when neither the primary nor the backup GPT can be read, `GPT::read_from` and `GPT::find_from` now return the one error that describes the disk: a damaged GPT over an I/O error, an I/O error over `Error::InvalidSignature`, and the primary copy's error over the backup's when the two are of the same kind (#155)
 - Remove the `wincode` dependency (#149)
 - `GPTHeader`, `GPTPartitionEntry` and `PartitionName` no longer implement wincode's `SchemaRead`/`SchemaWrite`. Use the new `from_bytes`/`to_bytes` methods to encode them in memory (#149)
 - `GPTHeader::generate_partition_entry_array_crc32` and `GPTHeader::update_partition_entry_array_crc32` now return a `Result`: the array must hold as many entries as the header describes (#149)
