@@ -2425,6 +2425,11 @@ mod test {
                 x => panic!("unexpected result for new_from with {ss}: {x:?}"),
             }
 
+            match GPTHeader::new_from(&mut cur, ss, [0xff; 16]) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPTHeader::new_from with {ss}: {x:?}"),
+            }
+
             let mut f = fs::File::open(DISK1).unwrap();
             match GPT::read_from(&mut f, ss) {
                 Err(Error::InvalidSectorSize(x)) if x == ss => {}
@@ -2432,10 +2437,15 @@ mod test {
             }
 
             f.seek(SeekFrom::Start(512)).unwrap();
-            let header = GPTHeader::read_from(&mut f).unwrap();
+            let mut header = GPTHeader::read_from(&mut f).unwrap();
             match header.read_partitions(&mut f, ss) {
                 Err(Error::InvalidSectorSize(x)) if x == ss => {}
                 x => panic!("unexpected result for read_partitions with {ss}: {x:?}"),
+            }
+
+            match header.update_from(&mut f, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPTHeader::update_from with {ss}: {x:?}"),
             }
 
             let mut gpt = GPT::read_from(&mut f, 512).unwrap();
@@ -2460,6 +2470,39 @@ mod test {
                 x => panic!("unexpected result for write_protective_mbr_into with {ss}: {x:?}"),
             }
             assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            match GPT::write_bootable_protective_mbr_into(&mut cur, ss) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!(
+                    "unexpected result for write_bootable_protective_mbr_into with {ss}: {x:?}"
+                ),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            gpt.sector_size = ss;
+            match gpt.write_into(&mut cur) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPT::write_into with {ss}: {x:?}"),
+            }
+            assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            fs::write(tmp.path(), &before).unwrap();
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(tmp.path())
+                .unwrap();
+            match gpt.write_into_file(&mut file) {
+                Err(Error::InvalidSectorSize(x)) if x == ss => {}
+                x => panic!("unexpected result for GPT::write_into_file with {ss}: {x:?}"),
+            }
+            drop(file);
+            assert_eq!(
+                fs::read(tmp.path()).unwrap(),
+                before,
+                "the file was written to"
+            );
         }
     }
 
