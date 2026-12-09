@@ -55,11 +55,6 @@ pub enum Error {
     /// An error that occurs when the CRC32 checksum of the partition entries array doesn't match
     /// the expected checksum for the actual partition entries array.
     InvalidPartitionEntryArrayChecksum(u32, u32),
-    /// An error that occurs when reading a GPT from a file did not succeed.
-    ///
-    /// The first argument is the error that occurred when trying to read the primary header.
-    /// The second argument is the error that occurred when trying to read the backup header.
-    ReadError(Box<Error>, Box<Error>),
     /// An error that occurs when there is not enough space left on the table to continue.
     NoSpaceLeft,
     /// An error that occurs when there are partitions with the same GUID in the same array.
@@ -112,10 +107,6 @@ impl core::fmt::Display for Error {
             Error::InvalidPartitionEntryArrayChecksum(found, expected) => write!(
                 f,
                 "corrupted partition entry array CRC32 checksum ({found} != {expected})"
-            ),
-            Error::ReadError(primary, backup) => write!(
-                f,
-                "could not read primary header ({primary}) nor backup header ({backup})"
             ),
             Error::NoSpaceLeft => f.write_str("no space left"),
             Error::ConflictPartitionGUID => f.write_str("conflict of partition GUIDs"),
@@ -1023,6 +1014,10 @@ impl GPT {
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
     ///
+    /// When neither the primary nor the backup GPT can be read, the error that describes the disk
+    /// is returned: a damaged GPT over an I/O error, an I/O error over [`Error::InvalidSignature`],
+    /// and the primary copy's error over the backup's when the two are of the same kind.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -1054,26 +1049,50 @@ impl GPT {
         })();
 
         let (header, partitions) = primary.or_else(|primary_err| {
-            let len = reader.seek(SeekFrom::End(0))?;
-            if len < sector_size {
-                return Err(InvalidSignature);
-            }
+            // The seeks are inside so that their errors are ranked against the primary's too.
+            let backup: Result<Option<(GPTHeader, Vec<GPTPartitionEntry>)>> = (|| {
+                let len = reader.seek(SeekFrom::End(0))?;
+                if len < sector_size {
+                    return Ok(None);
+                }
 
-            reader.seek(SeekFrom::Start((len / sector_size - 1) * sector_size))?;
+                reader.seek(SeekFrom::Start((len / sector_size - 1) * sector_size))?;
 
-            (|| {
                 let header = {
                     let mut sector = vec![0; sector_size_bytes];
                     reader.read_exact(&mut sector)?;
                     GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
                 };
                 let partitions = header.read_partitions(&mut reader, sector_size)?;
-                Ok((header, partitions))
-            })()
-            .map_err(|backup_err| match (primary_err, backup_err) {
-                (InvalidSignature, InvalidSignature) => InvalidSignature,
-                (x, y) => ReadError(Box::new(x), Box::new(y)),
-            })
+                Ok(Some((header, partitions)))
+            })();
+
+            match backup {
+                Ok(Some(gpt)) => Ok(gpt),
+                // The device is shorter than a sector, so there is no GPT on it. Ranking would
+                // return the primary's I/O error for its short read instead.
+                Ok(None) => Err(InvalidSignature),
+                Err(backup_err) => {
+                    // Neither copy could be read: a damaged GPT says more than an I/O error, and
+                    // an I/O error more than an absent GPT. The primary copy wins ties.
+                    fn rank(err: &Error) -> u8 {
+                        match err {
+                            InvalidSignature => 0,
+                            Io(_) => 1,
+                            // Every other error a read can meet comes from header fields or
+                            // checksums that cannot be right, so a GPT is there but damaged. A
+                            // variant added for a failure of the device rather than of its
+                            // content belongs with `Io`.
+                            _ => 2,
+                        }
+                    }
+                    Err(if rank(&primary_err) >= rank(&backup_err) {
+                        primary_err
+                    } else {
+                        backup_err
+                    })
+                }
+            }
         })?;
 
         let align = GPT::find_alignment(&header, &partitions);
@@ -1095,10 +1114,10 @@ impl GPT {
     /// The second attempt is made if no GPT has been found with a sector size of 512, or if the
     /// reader returned an I/O error, because a disk with sectors of 4096 bytes may refuse to read
     /// 512 bytes. In the latter case, the error of the first attempt is returned if the second
-    /// attempt fails too and finds no GPT, or fails only with I/O errors as well, so that an I/O
-    /// error is not hidden behind a guess. If the second attempt found a GPT signature and failed
-    /// for another reason, such as a corrupted checksum, that error describes the disk and is
-    /// returned instead, because the I/O error at 512 only said that the sector size was wrong.
+    /// attempt found no GPT either or failed with an I/O error too, so that an I/O error is not
+    /// hidden behind a guess. If the second attempt found a GPT signature and failed for another
+    /// reason, such as a corrupted checksum, that error describes the disk and is returned
+    /// instead, because the I/O error at 512 only said that the sector size was wrong.
     ///
     /// A blank disk with sectors of 4096 bytes that refuses partial reads therefore returns an I/O
     /// error and not [`Error::InvalidSignature`], since nothing tells it from a real I/O error.
@@ -1123,18 +1142,10 @@ impl GPT {
     {
         use self::Error::*;
 
-        fn is_io(err: &Error) -> bool {
-            match err {
-                Io(_) => true,
-                ReadError(primary_err, backup_err) => is_io(primary_err) && is_io(backup_err),
-                _ => false,
-            }
-        }
-
         Self::read_from(&mut reader, 512).or_else(|err_at_512| match err_at_512 {
             InvalidSignature => Self::read_from(&mut reader, 4096),
-            err if is_io(&err) => Self::read_from(&mut reader, 4096).map_err(|err_at_4096| {
-                if matches!(err_at_4096, InvalidSignature) || is_io(&err_at_4096) {
+            err @ Io(_) => Self::read_from(&mut reader, 4096).map_err(|err_at_4096| {
+                if matches!(err_at_4096, InvalidSignature | Io(_)) {
                     err
                 } else {
                     err_at_4096
@@ -1962,7 +1973,7 @@ mod test {
         let mut reader = WholeSectors::new(fs::read(DISK2).unwrap(), 4096);
         assert!(matches!(
             GPT::read_from(&mut reader, 512).unwrap_err(),
-            Error::ReadError(..)
+            Error::Io(_)
         ));
         assert_eq!(GPT::find_from(&mut reader).unwrap().sector_size, 4096);
 
@@ -1972,26 +1983,20 @@ mod test {
             GPT::read_from(&mut reader, 4096).unwrap_err(),
             Error::InvalidSignature
         ));
-        match GPT::find_from(&mut reader).unwrap_err() {
-            Error::ReadError(primary_err, backup_err) => {
-                assert!(matches!(*primary_err, Error::Io(_)));
-                assert!(matches!(*backup_err, Error::Io(_)));
-            }
-            err => panic!("unexpected error: {err}"),
-        }
+        assert!(matches!(
+            GPT::find_from(&mut reader).unwrap_err(),
+            Error::Io(_)
+        ));
 
         // the 4096 probe found a GPT that is damaged, and its error describes the disk
         let mut data = fs::read(DISK2).unwrap();
         data[4096 + 16] ^= 0xff;
         let len = data.len();
         data[len - 4096 + 16] ^= 0xff;
-        match GPT::find_from(&mut WholeSectors::new(data, 4096)).unwrap_err() {
-            Error::ReadError(primary_err, backup_err) => {
-                assert!(matches!(*primary_err, Error::InvalidChecksum(..)));
-                assert!(matches!(*backup_err, Error::InvalidChecksum(..)));
-            }
-            err => panic!("unexpected error: {err}"),
-        }
+        assert!(matches!(
+            GPT::find_from(&mut WholeSectors::new(data, 4096)).unwrap_err(),
+            Error::InvalidChecksum(..)
+        ));
 
         // only an I/O error hints at a sector size the disk refuses, so others are returned as is
         let mut data = fs::read(DISK1).unwrap();
@@ -2000,8 +2005,116 @@ mod test {
         data[len - 512 + 16] ^= 0xff;
         assert!(matches!(
             GPT::find_from(&mut io::Cursor::new(data)).unwrap_err(),
-            Error::ReadError(..)
+            Error::InvalidChecksum(..)
         ));
+    }
+
+    struct Faulty {
+        cur: io::Cursor<Vec<u8>>,
+        refuse_seek_end: bool,
+        refuse_reads: std::ops::Range<u64>,
+    }
+
+    impl Read for Faulty {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.refuse_reads.contains(&self.cur.position()) {
+                return Err(io::Error::other("read refused"));
+            }
+            self.cur.read(buf)
+        }
+    }
+
+    impl Seek for Faulty {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.refuse_seek_end && matches!(pos, SeekFrom::End(_)) {
+                return Err(io::Error::other("seek from the end refused"));
+            }
+            self.cur.seek(pos)
+        }
+    }
+
+    #[test]
+    fn read_from_returns_the_more_descriptive_error() {
+        fn checksum_error(err: Error) -> (u32, u32) {
+            match err {
+                Error::InvalidChecksum(found, expected) => (found, expected),
+                err => panic!("expected InvalidChecksum, got {err:?}"),
+            }
+        }
+        fn read(data: Vec<u8>) -> Error {
+            GPT::read_from(&mut io::Cursor::new(data), 512).unwrap_err()
+        }
+
+        let disk = fs::read(DISK1).unwrap();
+        let len = disk.len();
+        let primary = 512;
+        let backup = len - 512;
+
+        // a damaged copy over an absent one, whichever copy is damaged
+        let mut data = disk.clone();
+        data[primary + 16] ^= 0xff;
+        data[backup..].fill(0);
+        let primary_err = checksum_error(read(data));
+
+        let mut data = disk.clone();
+        data[primary..primary + 512].fill(0);
+        data[backup + 16] ^= 0x0f;
+        let backup_err = checksum_error(read(data));
+        assert_ne!(primary_err, backup_err);
+
+        // the primary wins a tie
+        let mut data = disk.clone();
+        data[primary + 16] ^= 0xff;
+        data[backup + 16] ^= 0x0f;
+        assert_eq!(checksum_error(read(data)), primary_err);
+
+        // a damaged copy over an I/O error, whichever copy could not be read
+        let mut data = disk.clone();
+        data[primary + 16] ^= 0xff;
+        let mut reader = Faulty {
+            cur: io::Cursor::new(data),
+            refuse_seek_end: false,
+            refuse_reads: backup as u64..len as u64,
+        };
+        let err = GPT::read_from(&mut reader, 512).unwrap_err();
+        assert_eq!(checksum_error(err), primary_err);
+
+        let mut data = disk.clone();
+        data[backup + 16] ^= 0x0f;
+        let mut reader = Faulty {
+            cur: io::Cursor::new(data),
+            refuse_seek_end: false,
+            refuse_reads: primary as u64..primary as u64 + 512,
+        };
+        let err = GPT::read_from(&mut reader, 512).unwrap_err();
+        assert_eq!(checksum_error(err), backup_err);
+
+        // an I/O error over an absent copy
+        let mut data = disk.clone();
+        data[primary..primary + 512].fill(0);
+        let mut reader = Faulty {
+            cur: io::Cursor::new(data),
+            refuse_seek_end: false,
+            refuse_reads: backup as u64..len as u64,
+        };
+        assert!(matches!(
+            GPT::read_from(&mut reader, 512).unwrap_err(),
+            Error::Io(_)
+        ));
+
+        // the seeks to the backup are ranked too
+        let mut data = disk.clone();
+        data[primary + 16] ^= 0xff;
+        let mut reader = Faulty {
+            cur: io::Cursor::new(data),
+            refuse_seek_end: true,
+            refuse_reads: 0..0,
+        };
+        let err = GPT::read_from(&mut reader, 512).unwrap_err();
+        assert_eq!(checksum_error(err), primary_err);
+
+        // a device shorter than a sector holds no GPT, even though reading the primary failed
+        assert!(matches!(read(vec![0; 100]), Error::InvalidSignature));
     }
 
     #[test]
