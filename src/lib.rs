@@ -1085,9 +1085,9 @@ impl GPT {
         })
     }
 
-    /// Find the GPT on a reader. This function will try to read the GPT on a disk using a sector
-    /// size of 512 but if it fails it will automatically try to read the GPT using a sector size
-    /// of 4096.
+    /// Find the GPT on a reader. This function reads the GPT with a sector size of 512 and, if no
+    /// GPT is found that way or the reader refuses to read 512-byte sectors, tries again with a
+    /// sector size of 4096.
     ///
     /// # Implementation notes
     ///
