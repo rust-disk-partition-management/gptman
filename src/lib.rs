@@ -595,17 +595,6 @@ fn check_sector_size(sector_size: u64) -> Result<usize> {
     usize::try_from(sector_size).map_err(|_| Error::InvalidSectorSize(sector_size))
 }
 
-// The sector is read whole because some devices refuse partial reads. It is dropped on return, so
-// it does not add to the peak memory of the partition entries read after the header.
-fn read_header_sector<R>(reader: &mut R, sector_size: u64) -> Result<GPTHeader>
-where
-    R: Read + ?Sized,
-{
-    let mut sector = vec![0; sector_size as usize];
-    reader.read_exact(&mut sector)?;
-    GPTHeader::from_bytes(sector[..92].try_into().unwrap())
-}
-
 // Writes the chunks returned by `GPTHeader::prepare`, in order.
 fn write_chunks<W>(writer: &mut W, chunks: &[(u64, Vec<u8>)]) -> Result<()>
 where
@@ -1047,11 +1036,17 @@ impl GPT {
     {
         use self::Error::*;
 
-        check_sector_size(sector_size)?;
+        let sector_size_bytes = check_sector_size(sector_size)?;
 
         let primary: Result<(GPTHeader, Vec<GPTPartitionEntry>)> = (|| {
             reader.seek(SeekFrom::Start(sector_size))?;
-            let header = read_header_sector(&mut reader, sector_size)?;
+            // The sector is read whole because some devices refuse partial reads. It is dropped
+            // before the partition entries are read, so it does not add to their peak memory.
+            let header = {
+                let mut sector = vec![0; sector_size_bytes];
+                reader.read_exact(&mut sector)?;
+                GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
+            };
             let partitions = header.read_partitions(&mut reader, sector_size)?;
             Ok((header, partitions))
         })();
@@ -1064,15 +1059,19 @@ impl GPT {
 
             reader.seek(SeekFrom::Start((len / sector_size - 1) * sector_size))?;
 
-            read_header_sector(&mut reader, sector_size)
-                .and_then(|header| {
-                    let partitions = header.read_partitions(&mut reader, sector_size)?;
-                    Ok((header, partitions))
-                })
-                .map_err(|backup_err| match (primary_err, backup_err) {
-                    (InvalidSignature, InvalidSignature) => InvalidSignature,
-                    (x, y) => ReadError(Box::new(x), Box::new(y)),
-                })
+            (|| {
+                let header = {
+                    let mut sector = vec![0; sector_size_bytes];
+                    reader.read_exact(&mut sector)?;
+                    GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
+                };
+                let partitions = header.read_partitions(&mut reader, sector_size)?;
+                Ok((header, partitions))
+            })()
+            .map_err(|backup_err| match (primary_err, backup_err) {
+                (InvalidSignature, InvalidSignature) => InvalidSignature,
+                (x, y) => ReadError(Box::new(x), Box::new(y)),
+            })
         })?;
 
         let align = GPT::find_alignment(&header, &partitions);
@@ -3158,7 +3157,9 @@ mod test {
 
             let mut cur = WholeSectors::new(disk, ss);
             cur.seek(SeekFrom::Start(ss)).unwrap();
-            let header = read_header_sector(&mut cur, ss).unwrap();
+            let mut sector = vec![0; ss as usize];
+            cur.read_exact(&mut sector).unwrap();
+            let header = GPTHeader::from_bytes(sector[..92].try_into().unwrap()).unwrap();
             let read = header.read_partitions(&mut cur, ss).unwrap();
 
             assert_eq!(
