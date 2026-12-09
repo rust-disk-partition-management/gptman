@@ -324,8 +324,8 @@ impl GPTHeader {
     /// Read and validate the partition entry array that belongs to this header.
     ///
     /// Seeks the reader to the array with `partition_entry_lba` and `sector_size`, reads the
-    /// entries a sector at a time, then verifies `partition_entry_array_crc32` against the bytes
-    /// read.
+    /// sectors it spans one whole sector at a time, then verifies `partition_entry_array_crc32`
+    /// against the bytes of the entries.
     ///
     /// # Errors
     ///
@@ -356,14 +356,15 @@ impl GPTHeader {
 
         let total = self.number_of_partition_entries as usize;
         let entries_per_sector = sector_size_bytes / ENTRY_SIZE;
-        let entries_per_read = entries_per_sector.min(total);
         let mut partitions = Vec::with_capacity(total);
         let mut crc = crc32::Crc32::new();
-        let mut buf = vec![0; entries_per_read * ENTRY_SIZE];
+        // NOTE: the last sector is read whole even when the array ends before it, because some
+        //       devices refuse to read part of a sector.
+        let mut buf = vec![0; sector_size_bytes];
         for start in (0..total).step_by(entries_per_sector) {
             let count = (total - start).min(entries_per_sector);
             let len = count * ENTRY_SIZE;
-            reader.read_exact(&mut buf[..len])?;
+            reader.read_exact(&mut buf)?;
             crc.update(&buf[..len]);
             for bytes in buf[..len].chunks_exact(ENTRY_SIZE) {
                 partitions.push(GPTPartitionEntry::from_bytes(bytes.try_into().unwrap()));
@@ -592,6 +593,17 @@ fn check_sector_size(sector_size: u64) -> Result<usize> {
     }
 
     usize::try_from(sector_size).map_err(|_| Error::InvalidSectorSize(sector_size))
+}
+
+// The sector is read whole because some devices refuse partial reads. It is dropped on return, so
+// it does not add to the peak memory of the partition entries read after the header.
+fn read_header_sector<R>(reader: &mut R, sector_size: u64) -> Result<GPTHeader>
+where
+    R: Read + ?Sized,
+{
+    let mut sector = vec![0; sector_size as usize];
+    reader.read_exact(&mut sector)?;
+    GPTHeader::from_bytes(sector[..92].try_into().unwrap())
 }
 
 // Writes the chunks returned by `GPTHeader::prepare`, in order.
@@ -1013,6 +1025,8 @@ impl GPT {
     /// The field `last_usable_lba` on the header is not updated to reflect the actual size of the
     /// disk. You must do this yourself by calling `update_from`.
     ///
+    /// Only whole sectors are read, starting at a sector boundary.
+    ///
     /// # Errors
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
@@ -1037,7 +1051,7 @@ impl GPT {
 
         let primary: Result<(GPTHeader, Vec<GPTPartitionEntry>)> = (|| {
             reader.seek(SeekFrom::Start(sector_size))?;
-            let header = GPTHeader::read_from(&mut reader)?;
+            let header = read_header_sector(&mut reader, sector_size)?;
             let partitions = header.read_partitions(&mut reader, sector_size)?;
             Ok((header, partitions))
         })();
@@ -1050,7 +1064,7 @@ impl GPT {
 
             reader.seek(SeekFrom::Start((len / sector_size - 1) * sector_size))?;
 
-            GPTHeader::read_from(&mut reader)
+            read_header_sector(&mut reader, sector_size)
                 .and_then(|header| {
                     let partitions = header.read_partitions(&mut reader, sector_size)?;
                     Ok((header, partitions))
@@ -1855,6 +1869,63 @@ mod test {
             GPT::read_from(&mut empty, 512).expect_err("Should fail on short input"),
             Error::InvalidSignature
         ));
+    }
+
+    // A reader that refuses to read anything else than whole sectors, like the disks of some
+    // operating systems do.
+    struct WholeSectors {
+        cur: io::Cursor<Vec<u8>>,
+        sector_size: u64,
+    }
+
+    impl WholeSectors {
+        fn new(data: Vec<u8>, sector_size: u64) -> WholeSectors {
+            WholeSectors {
+                cur: io::Cursor::new(data),
+                sector_size,
+            }
+        }
+    }
+
+    impl Read for WholeSectors {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.cur.position() % self.sector_size != 0
+                || buf.len() as u64 % self.sector_size != 0
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.cur.read(buf)
+        }
+    }
+
+    impl Seek for WholeSectors {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.cur.seek(pos)
+        }
+    }
+
+    #[test]
+    fn read_whole_sectors() {
+        fn test(path: &str, ss: u64) {
+            let mut data = fs::read(path).unwrap();
+            let gpt = GPT::read_from(&mut io::Cursor::new(&data), ss).unwrap();
+
+            let mut reader = WholeSectors::new(data.clone(), ss);
+            assert_eq!(GPT::read_from(&mut reader, ss).unwrap(), gpt);
+
+            // from the backup header
+            data[ss as usize] = 0;
+            let mut reader = WholeSectors::new(data, ss);
+            let backup = GPT::read_from(&mut reader, ss).unwrap();
+            assert!(backup.is_backup());
+            assert_eq!(backup[1], gpt[1]);
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+
+        let mut reader = WholeSectors::new(fs::read(DISK1).unwrap(), 512);
+        assert_eq!(GPT::find_from(&mut reader).unwrap().sector_size, 512);
     }
 
     #[test]
@@ -2990,12 +3061,12 @@ mod test {
 
     #[test]
     fn read_partitions_in_sectors_of_each_supported_size() {
-        // NOTE: the array is read a sector at a time, so the last read is a partial one whenever
-        //       the number of entries is not a multiple of the entries per sector.
+        // NOTE: some devices refuse partial sector reads, so the padding after the last entry is
+        //       read too and must be ignored whenever the entries do not fill their last sector.
         for (ss, count) in [
             (512u64, 128u32), // 4 entries per sector, exact
             (512, 130),       // 4 entries per sector, 2 left over
-            (512, 1),         // a single entry, a partial read
+            (512, 1),         // a single entry, the rest of its sector is padding
             (4096, 128),      // 32 entries per sector, exact
             (4096, 33),       // 32 entries per sector, 1 left over
             (512, 256),       // twice the usual table, 64 reads
@@ -3035,9 +3106,9 @@ mod test {
                 disk[offset..offset + 128].copy_from_slice(&entry.to_bytes());
             }
 
-            let mut cur = io::Cursor::new(&mut disk[..]);
+            let mut cur = WholeSectors::new(disk, ss);
             cur.seek(SeekFrom::Start(ss)).unwrap();
-            let header = GPTHeader::read_from(&mut cur).unwrap();
+            let header = read_header_sector(&mut cur, ss).unwrap();
             let read = header.read_partitions(&mut cur, ss).unwrap();
 
             assert_eq!(
