@@ -1093,7 +1093,10 @@ impl GPT {
     /// The second attempt is made if no GPT has been found with a sector size of 512, or if the
     /// reader returned an I/O error, because a disk with sectors of 4096 bytes may refuse to read
     /// 512 bytes. In the latter case, the error of the first attempt is returned if the second
-    /// attempt fails too, so that an I/O error is not hidden behind a guess.
+    /// attempt fails too and finds no GPT, or fails only with I/O errors as well, so that an I/O
+    /// error is not hidden behind a guess. If the second attempt found a GPT signature and failed
+    /// for another reason, such as a corrupted checksum, that error describes the disk and is
+    /// returned instead, because the I/O error at 512 only said that the sector size was wrong.
     ///
     /// # Examples
     ///
@@ -1125,7 +1128,13 @@ impl GPT {
 
         Self::read_from(&mut reader, 512).or_else(|err_at_512| match err_at_512 {
             InvalidSignature => Self::read_from(&mut reader, 4096),
-            err if is_io(&err) => Self::read_from(&mut reader, 4096).map_err(|_| err),
+            err if is_io(&err) => Self::read_from(&mut reader, 4096).map_err(|err_at_4096| {
+                if matches!(err_at_4096, InvalidSignature) || is_io(&err_at_4096) {
+                    err
+                } else {
+                    err_at_4096
+                }
+            }),
             err => Err(err),
         })
     }
@@ -1962,6 +1971,19 @@ mod test {
             Error::ReadError(primary_err, backup_err) => {
                 assert!(matches!(*primary_err, Error::Io(_)));
                 assert!(matches!(*backup_err, Error::Io(_)));
+            }
+            err => panic!("unexpected error: {err}"),
+        }
+
+        // the 4096 probe found a GPT that is damaged, and its error describes the disk
+        let mut data = fs::read(DISK2).unwrap();
+        data[4096 + 16] ^= 0xff;
+        let len = data.len();
+        data[len - 4096 + 16] ^= 0xff;
+        match GPT::find_from(&mut WholeSectors::new(data, 4096)).unwrap_err() {
+            Error::ReadError(primary_err, backup_err) => {
+                assert!(matches!(*primary_err, Error::InvalidChecksum(..)));
+                assert!(matches!(*backup_err, Error::InvalidChecksum(..)));
             }
             err => panic!("unexpected error: {err}"),
         }
