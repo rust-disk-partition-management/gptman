@@ -55,11 +55,6 @@ pub enum Error {
     /// An error that occurs when the CRC32 checksum of the partition entries array doesn't match
     /// the expected checksum for the actual partition entries array.
     InvalidPartitionEntryArrayChecksum(u32, u32),
-    /// An error that occurs when reading a GPT from a file did not succeed.
-    ///
-    /// The first argument is the error that occurred when trying to read the primary header.
-    /// The second argument is the error that occurred when trying to read the backup header.
-    ReadError(Box<Error>, Box<Error>),
     /// An error that occurs when there is not enough space left on the table to continue.
     NoSpaceLeft,
     /// An error that occurs when there are partitions with the same GUID in the same array.
@@ -112,10 +107,6 @@ impl core::fmt::Display for Error {
             Error::InvalidPartitionEntryArrayChecksum(found, expected) => write!(
                 f,
                 "corrupted partition entry array CRC32 checksum ({found} != {expected})"
-            ),
-            Error::ReadError(primary, backup) => write!(
-                f,
-                "could not read primary header ({primary}) nor backup header ({backup})"
             ),
             Error::NoSpaceLeft => f.write_str("no space left"),
             Error::ConflictPartitionGUID => f.write_str("conflict of partition GUIDs"),
@@ -1023,6 +1014,10 @@ impl GPT {
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
     ///
+    /// When neither the primary nor the backup GPT can be read, the error that describes the disk
+    /// is returned: a damaged GPT over an I/O error, an I/O error over [`Error::InvalidSignature`],
+    /// and the primary copy's error over the backup's when the two are of the same kind.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -1070,9 +1065,22 @@ impl GPT {
                 let partitions = header.read_partitions(&mut reader, sector_size)?;
                 Ok((header, partitions))
             })()
-            .map_err(|backup_err| match (primary_err, backup_err) {
-                (InvalidSignature, InvalidSignature) => InvalidSignature,
-                (x, y) => ReadError(Box::new(x), Box::new(y)),
+            .map_err(|backup_err| {
+                // Neither copy could be read. The error that describes the disk is returned: a
+                // damaged GPT is more informative than an I/O error, and an I/O error more than
+                // an absent GPT. The primary copy wins ties.
+                fn rank(err: &Error) -> u8 {
+                    match err {
+                        InvalidSignature => 0,
+                        Io(_) => 1,
+                        _ => 2,
+                    }
+                }
+                if rank(&primary_err) >= rank(&backup_err) {
+                    primary_err
+                } else {
+                    backup_err
+                }
             })
         })?;
 
@@ -1095,10 +1103,10 @@ impl GPT {
     /// The second attempt is made if no GPT has been found with a sector size of 512, or if the
     /// reader returned an I/O error, because a disk with sectors of 4096 bytes may refuse to read
     /// 512 bytes. In the latter case, the error of the first attempt is returned if the second
-    /// attempt fails too and finds no GPT, or fails only with I/O errors as well, so that an I/O
-    /// error is not hidden behind a guess. If the second attempt found a GPT signature and failed
-    /// for another reason, such as a corrupted checksum, that error describes the disk and is
-    /// returned instead, because the I/O error at 512 only said that the sector size was wrong.
+    /// attempt found no GPT either or failed with an I/O error too, so that an I/O error is not
+    /// hidden behind a guess. If the second attempt found a GPT signature and failed for another
+    /// reason, such as a corrupted checksum, that error describes the disk and is returned
+    /// instead, because the I/O error at 512 only said that the sector size was wrong.
     ///
     /// A blank disk with sectors of 4096 bytes that refuses partial reads therefore returns an I/O
     /// error and not [`Error::InvalidSignature`], since nothing tells it from a real I/O error.
@@ -1123,23 +1131,17 @@ impl GPT {
     {
         use self::Error::*;
 
-        fn is_io(err: &Error) -> bool {
-            match err {
-                Io(_) => true,
-                ReadError(primary_err, backup_err) => is_io(primary_err) && is_io(backup_err),
-                _ => false,
-            }
-        }
-
         Self::read_from(&mut reader, 512).or_else(|err_at_512| match err_at_512 {
             InvalidSignature => Self::read_from(&mut reader, 4096),
-            err if is_io(&err) => Self::read_from(&mut reader, 4096).map_err(|err_at_4096| {
-                if matches!(err_at_4096, InvalidSignature) || is_io(&err_at_4096) {
-                    err
-                } else {
-                    err_at_4096
-                }
-            }),
+            err if matches!(err, Io(_)) => {
+                Self::read_from(&mut reader, 4096).map_err(|err_at_4096| {
+                    if matches!(err_at_4096, InvalidSignature | Io(_)) {
+                        err
+                    } else {
+                        err_at_4096
+                    }
+                })
+            }
             err => Err(err),
         })
     }
@@ -1962,7 +1964,7 @@ mod test {
         let mut reader = WholeSectors::new(fs::read(DISK2).unwrap(), 4096);
         assert!(matches!(
             GPT::read_from(&mut reader, 512).unwrap_err(),
-            Error::ReadError(..)
+            Error::Io(_)
         ));
         assert_eq!(GPT::find_from(&mut reader).unwrap().sector_size, 4096);
 
@@ -1972,26 +1974,20 @@ mod test {
             GPT::read_from(&mut reader, 4096).unwrap_err(),
             Error::InvalidSignature
         ));
-        match GPT::find_from(&mut reader).unwrap_err() {
-            Error::ReadError(primary_err, backup_err) => {
-                assert!(matches!(*primary_err, Error::Io(_)));
-                assert!(matches!(*backup_err, Error::Io(_)));
-            }
-            err => panic!("unexpected error: {err}"),
-        }
+        assert!(matches!(
+            GPT::find_from(&mut reader).unwrap_err(),
+            Error::Io(_)
+        ));
 
         // the 4096 probe found a GPT that is damaged, and its error describes the disk
         let mut data = fs::read(DISK2).unwrap();
         data[4096 + 16] ^= 0xff;
         let len = data.len();
         data[len - 4096 + 16] ^= 0xff;
-        match GPT::find_from(&mut WholeSectors::new(data, 4096)).unwrap_err() {
-            Error::ReadError(primary_err, backup_err) => {
-                assert!(matches!(*primary_err, Error::InvalidChecksum(..)));
-                assert!(matches!(*backup_err, Error::InvalidChecksum(..)));
-            }
-            err => panic!("unexpected error: {err}"),
-        }
+        assert!(matches!(
+            GPT::find_from(&mut WholeSectors::new(data, 4096)).unwrap_err(),
+            Error::InvalidChecksum(..)
+        ));
 
         // only an I/O error hints at a sector size the disk refuses, so others are returned as is
         let mut data = fs::read(DISK1).unwrap();
@@ -2000,7 +1996,7 @@ mod test {
         data[len - 512 + 16] ^= 0xff;
         assert!(matches!(
             GPT::find_from(&mut io::Cursor::new(data)).unwrap_err(),
-            Error::ReadError(..)
+            Error::InvalidChecksum(..)
         ));
     }
 
