@@ -23,8 +23,8 @@ const REREAD_FIRST_DELAY: Duration = Duration::from_millis(10);
 const REREAD_MAX_DELAY: Duration = Duration::from_millis(200);
 
 // TEST: switches off parts of the fix so CI shows which of them the tests need.
-const TEST_LOCK: bool = false;
-const TEST_RETRY: bool = true;
+const TEST_LOCK: bool = true;
+const TEST_RETRY: bool = false;
 
 /// An error that can happen while doing an ioctl call with a block device
 #[derive(Debug)]
