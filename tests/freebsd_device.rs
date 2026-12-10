@@ -6,7 +6,7 @@
 use gptman::GPT;
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 fn device() -> (File, u64) {
     // NOTE: a missing variable fails the test instead of skipping it, so that a broken job
@@ -65,4 +65,17 @@ fn read_and_write_a_gpt_on_a_device() {
     // Restore both copies, so that gpart can check them after this test.
     gpt.write_into_file(&mut f).unwrap();
     assert_eq!(GPT::read_from(&mut f, ss).unwrap(), gpt);
+
+    gpt.write_protective_mbr_into(&mut f).unwrap();
+    f.sync_data().unwrap();
+    let mut mbr = vec![0; ss as usize];
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.read_exact(&mut mbr).unwrap();
+    assert_eq!(mbr[450], 0xee);
+    assert_eq!(mbr[510..512], [0x55, 0xaa]);
+    assert_eq!(u32::from_le_bytes(mbr[454..458].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(mbr[458..462].try_into().unwrap()),
+        u32::try_from(len / ss - 1).unwrap_or(u32::MAX)
+    );
 }
