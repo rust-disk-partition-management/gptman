@@ -90,6 +90,12 @@ pub enum Error {
     /// The first argument is the LBA the header gives (`primary_lba`), the second the LBA it was
     /// read at.
     InvalidHeaderLocation(u64, u64),
+    /// The disk is too small to hold a GPT: both copies of the header and of the partition entry
+    /// array, and at least one usable sector.
+    DiskTooSmall,
+    /// The partition entry array of a header overlaps the protective MBR, one of the two headers,
+    /// or the usable sectors, or the usable sectors are an empty range.
+    InvalidPartitionEntryArrayLayout,
 }
 
 impl core::fmt::Display for Error {
@@ -134,6 +140,11 @@ impl core::fmt::Display for Error {
             Error::InvalidHeaderLocation(found, expected) => write!(
                 f,
                 "the header says it is at LBA {found} but was read at LBA {expected}"
+            ),
+            Error::DiskTooSmall => f.write_str("the disk is too small to hold a GPT"),
+            Error::InvalidPartitionEntryArrayLayout => f.write_str(
+                "invalid partition entry array layout: the array must not overlap the protective \
+                MBR, the headers or the usable sectors, and the usable sectors must not be empty",
             ),
         }
     }
@@ -200,6 +211,8 @@ impl GPTHeader {
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// The disk has to be large enough for a GPT, or [`Error::DiskTooSmall`] is returned.
     pub fn new_from<R>(reader: &mut R, sector_size: u64, disk_guid: [u8; 16]) -> Result<GPTHeader>
     where
         R: Read + Seek,
@@ -402,7 +415,10 @@ impl GPTHeader {
     /// # Errors
     ///
     /// The header has to be one gptman can read back: a size of 92 bytes, a partition entry size
-    /// of 128 bytes, and as many partition entries as `number_of_partition_entries`.
+    /// of 128 bytes, and as many partition entries as `number_of_partition_entries`. The partition
+    /// entry array must not overlap the protective MBR, either header or the usable sectors, and
+    /// the usable sectors must not be empty, or [`Error::InvalidPartitionEntryArrayLayout`] is
+    /// returned.
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
@@ -431,10 +447,41 @@ impl GPTHeader {
             return Err(Error::InvalidHeaderSize);
         }
         self.check_partition_entry_array()?;
+        self.check_layout(sector_size)?;
         self.update_partition_entry_array_crc32(partitions)?;
         self.update_crc32_checksum();
 
         self.chunks(sector_size, partitions)
+    }
+
+    // Nothing else checks the layout: `number_of_partition_entries` is a public field, and a header
+    // read from a disk written by another tool can describe any layout, so writing such a copy
+    // would overwrite a header or the start of the usable sectors.
+    fn check_layout(&self, sector_size: u64) -> Result<()> {
+        check_sector_size(sector_size)?;
+
+        if self.first_usable_lba > self.last_usable_lba {
+            return Err(Error::InvalidPartitionEntryArrayLayout);
+        }
+
+        let array_sectors = (u64::from(self.number_of_partition_entries)
+            * u64::from(self.size_of_partition_entry))
+        .div_ceil(sector_size);
+        let start = self.partition_entry_lba;
+        let end = start
+            .checked_add(array_sectors)
+            .ok_or(Error::InvalidPartitionEntryArrayLayout)?;
+        let array = start..end;
+
+        if array.contains(&0)
+            || array.contains(&self.primary_lba)
+            || array.contains(&self.backup_lba)
+            || (start < end && start <= self.last_usable_lba && self.first_usable_lba < end)
+        {
+            return Err(Error::InvalidPartitionEntryArrayLayout);
+        }
+
+        Ok(())
     }
 
     // Returns the data to write for this copy of the GPT as (offset in bytes, data), in the order
@@ -544,30 +591,47 @@ impl GPTHeader {
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// The disk has to hold the protective MBR, both headers, both partition entry arrays and at
+    /// least one usable sector, or [`Error::DiskTooSmall`] is returned and the header is left
+    /// unchanged.
     pub fn update_from<S>(&mut self, seeker: &mut S, sector_size: u64) -> Result<()>
     where
         S: Seek + ?Sized,
     {
         check_sector_size(sector_size)?;
-        let partition_array_size = (u64::from(self.number_of_partition_entries)
-            * u64::from(self.size_of_partition_entry)
-            - 1)
-            / sector_size
-            + 1;
+        let array_sectors = (u64::from(self.number_of_partition_entries)
+            * u64::from(self.size_of_partition_entry))
+        .div_ceil(sector_size);
         let len = seeker.seek(SeekFrom::End(0))? / sector_size;
-        if self.primary_lba == 1 {
-            self.backup_lba = len - 1;
-        } else {
-            self.primary_lba = len - 1;
+
+        // NOTE: nothing is changed until the disk is known to be large enough, so a failed call
+        //       leaves the header as it was.
+        let min_len = array_sectors
+            .checked_mul(2)
+            .and_then(|x| x.checked_add(4))
+            .ok_or(Error::DiskTooSmall)?;
+        if len < min_len {
+            return Err(Error::DiskTooSmall);
         }
-        self.last_usable_lba = len - partition_array_size - 1 - 1;
-        self.first_usable_lba = 2 + partition_array_size;
-        // NOTE: the partition_entry_lba is either 2 either something near the end of the disk.
+
+        let last_lba = len - 1;
+        let last_usable_lba = last_lba - array_sectors - 1;
+        let first_usable_lba = 2 + array_sectors;
+
+        if self.primary_lba == 1 {
+            self.backup_lba = last_lba;
+        } else {
+            self.primary_lba = last_lba;
+        }
+        self.last_usable_lba = last_usable_lba;
+        self.first_usable_lba = first_usable_lba;
+        // NOTE: the partition_entry_lba is either 2 or something near the end of the disk.
         //       If it is something near the end of the disk, it means the self object is a backup
         //       GPT header (which is located at the end of the disk) and its partition_entry_lba
         //       must be updated accordingly
         if self.partition_entry_lba != 2 {
-            self.partition_entry_lba = self.last_usable_lba + 1;
+            self.partition_entry_lba = last_usable_lba + 1;
         }
 
         Ok(())
@@ -1000,6 +1064,8 @@ impl GPT {
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
     ///
+    /// The disk has to be large enough for a GPT, or [`Error::DiskTooSmall`] is returned.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -1372,6 +1438,11 @@ impl GPT {
     /// The sector size (the `sector_size` field) has to be a power of two of at least 512 bytes,
     /// or [`Error::InvalidSectorSize`] is returned.
     ///
+    /// The partition entry array of each copy must not overlap the protective MBR, either header or
+    /// the usable sectors, and the usable sectors must not be empty, or
+    /// [`Error::InvalidPartitionEntryArrayLayout`] is returned. Call [`GPTHeader::update_from`]
+    /// after changing `number_of_partition_entries` to lay the GPT out again.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -1400,7 +1471,9 @@ impl GPT {
     /// # Errors
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
-    /// [`Error::InvalidSectorSize`] is returned.
+    /// [`Error::InvalidSectorSize`] is returned. The layout of each copy is checked as by
+    /// [`Self::write_into`], which returns [`Error::InvalidPartitionEntryArrayLayout`] for an
+    /// invalid one.
     ///
     /// # Examples
     ///
@@ -1439,6 +1512,10 @@ impl GPT {
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
     /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// The partition entry array of each copy must not overlap the protective MBR, either header or
+    /// the usable sectors, and the usable sectors must not be empty, or
+    /// [`Error::InvalidPartitionEntryArrayLayout`] is returned.
     ///
     /// # Examples
     ///
@@ -3142,6 +3219,124 @@ mod test {
     }
 
     #[test]
+    fn new_from_rejects_a_disk_too_small_for_a_gpt() {
+        // NOTE: the layout used to be computed with plain subtractions: an empty or tiny disk
+        //       panicked, and a 40-sector one gave a first usable LBA past the last one.
+        for sectors in [0, 10, 40, 67] {
+            let mut cur = io::Cursor::new(vec![0; sectors * 512]);
+            match GPT::new_from(&mut cur, 512, [0xff; 16]) {
+                Err(Error::DiskTooSmall) => {}
+                x => panic!("unexpected result for {sectors} sectors: {x:?}"),
+            }
+        }
+
+        // two headers, two 32-sector arrays, the protective MBR and one usable sector
+        let mut cur = io::Cursor::new(vec![0; 68 * 512]);
+        let gpt = GPT::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+        assert_eq!(gpt.header.first_usable_lba, 34);
+        assert_eq!(gpt.header.last_usable_lba, 34);
+    }
+
+    #[test]
+    fn update_from_leaves_the_header_unchanged_on_error() {
+        let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+        let mut header = GPTHeader::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+        let before = header.clone();
+
+        match header.update_from(&mut io::Cursor::new(vec![0; 10 * 512]), 512) {
+            Err(Error::DiskTooSmall) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(header, before);
+    }
+
+    #[test]
+    fn update_from_without_partition_entries() {
+        let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+        let mut header = GPTHeader::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+        header.number_of_partition_entries = 0;
+        header.update_from(&mut cur, 512).unwrap();
+        assert_eq!(header.first_usable_lba, 2);
+        assert_eq!(header.last_usable_lba, 98);
+        assert_eq!(header.backup_lba, 99);
+    }
+
+    #[test]
+    fn write_into_rejects_an_array_that_does_not_fit_the_layout() {
+        // NOTE: issue #153: growing the array without laying the GPT out again made the primary
+        //       array run into the first usable LBA and the backup array into the backup header.
+        let ss = 512;
+        let mut cur = io::Cursor::new(vec![0; 200 * ss as usize]);
+        let mut gpt = GPT::new_from(&mut cur, ss, [0xff; 16]).unwrap();
+        while gpt.partitions.len() < 130 {
+            gpt.partitions.push(GPTPartitionEntry::empty());
+        }
+        gpt.header.number_of_partition_entries = 130;
+
+        let before = cur.get_ref().clone();
+        match gpt.write_into(&mut cur) {
+            Err(Error::InvalidPartitionEntryArrayLayout) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+        // each copy is checked on its own: the primary array runs into the usable sectors
+        let mut header = gpt.header.clone();
+        match header.write_into(&mut cur, ss, &gpt.partitions) {
+            Err(Error::InvalidPartitionEntryArrayLayout) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(cur.get_ref(), &before, "the disk was written to");
+
+        gpt.header.update_from(&mut cur, ss).unwrap();
+        gpt.write_into(&mut cur).unwrap();
+    }
+
+    #[test]
+    fn check_layout_rejects_an_invalid_layout() {
+        fn check(header: &GPTHeader) {
+            match header.check_layout(512) {
+                Err(Error::InvalidPartitionEntryArrayLayout) => {}
+                x => panic!("unexpected result for {header:?}: {x:?}"),
+            }
+        }
+
+        let mut cur = io::Cursor::new(vec![0; 100 * 512]);
+        let header = GPTHeader::new_from(&mut cur, 512, [0xff; 16]).unwrap();
+        assert!(header.check_layout(512).is_ok());
+
+        let mut x = header.clone();
+        x.first_usable_lba = x.last_usable_lba + 1;
+        check(&x);
+
+        let mut x = header.clone();
+        x.partition_entry_lba = 0;
+        check(&x);
+
+        let mut x = header.clone();
+        x.partition_entry_lba = 1;
+        check(&x);
+
+        let mut x = header.clone();
+        x.partition_entry_lba = x.backup_lba - 31;
+        check(&x);
+
+        let mut x = header.clone();
+        x.partition_entry_lba = x.last_usable_lba;
+        check(&x);
+
+        let mut x = header.clone();
+        x.partition_entry_lba = u64::MAX - 1;
+        check(&x);
+
+        // an empty array overlaps nothing, even where its start falls inside the usable sectors
+        let mut x = header.clone();
+        x.number_of_partition_entries = 0;
+        x.partition_entry_lba = 50;
+        assert!(x.check_layout(512).is_ok());
+    }
+
+    #[test]
     fn get_maximum_partition_size_on_empty_disk() {
         let mut gpt = GPT::find_from(&mut fs::File::open(DISK1).unwrap()).unwrap();
         gpt.align = 1;
@@ -3752,10 +3947,11 @@ mod test {
             let entries: Vec<GPTPartitionEntry> = (0..count).map(|_| entry).collect();
 
             // NOTE: `new_from` describes 128 entries by default, so the disk has to be large
-            //       enough for those before the count is changed to the one under test.
-            let sectors = 2 + 16384usize.div_ceil(ss as usize);
+            //       enough for those before the count is changed to the one under test: the
+            //       protective MBR, two headers, two arrays and one usable sector.
+            let sectors = 4 + 2 * 16384usize.div_ceil(ss as usize);
             let mut header = GPTHeader::new_from(
-                &mut io::Cursor::new(vec![0; ss as usize * (sectors + 1)]),
+                &mut io::Cursor::new(vec![0; ss as usize * sectors]),
                 ss,
                 [3; 16],
             )

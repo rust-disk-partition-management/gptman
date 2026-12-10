@@ -27,6 +27,8 @@ Changed:
 - Write whole sectors only: the partition entry array is written in a single write and the reserved bytes that follow the GPT header in its sector are now zeroed, as required by UEFI (#137)
 - `GPT::read_from` and `GPT::find_from` check that each header was read at the LBA it gives as its own, as UEFI requires: a primary header that fails the check is rejected with `Error::InvalidHeaderLocation` and the backup is read instead (#158)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` set the disk signature, the 2 bytes after it and the rest of a sector larger than 512 bytes to zero, as UEFI requires, instead of leaving them as they were (#152)
+- `GPTHeader::update_from` and the `new_from` functions return `Error::DiskTooSmall` on a disk too small to hold both copies of the GPT and one usable sector, and leave the header unchanged, instead of panicking on an empty or tiny disk or giving a first usable LBA past the last one. `update_from` no longer panics on a header with no partition entries (#153)
+- `GPTHeader::write_into`, `GPT::write_into`, `GPT::write_into_file` and `GPT::write_into_with_barrier` return `Error::InvalidPartitionEntryArrayLayout` before writing anything when the partition entry array of a copy would overlap the protective MBR, a header or the usable sectors, or when the usable sectors are empty. Growing `number_of_partition_entries` without a call to `update_from` used to make the array overwrite the backup header and the first usable sector (#153)
 
 Added:
 
@@ -35,6 +37,7 @@ Added:
 - `Error::InvalidSectorSize` (#137)
 - Add `GPT::probe`, which reads both copies of the GPT and returns the outcome of each one in a `GPTProbe`, so a repair tool can tell which copy is damaged and rewrite it from the other one (#158)
 - `Error::InvalidHeaderLocation`, returned for a header that was not read at the LBA it gives as its own (#158)
+- `Error::DiskTooSmall` and `Error::InvalidPartitionEntryArrayLayout` (#153)
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)
