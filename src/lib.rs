@@ -1704,8 +1704,11 @@ impl GPT {
     /// must also be readable: a file has to be opened for reading and writing, for example with
     /// [`std::fs::OpenOptions`].
     ///
-    /// The protective partition covers the whole disk, whose size is taken from the length of
-    /// the writer, so the GPT should be written first. The writer is not flushed: for a file or a
+    /// The size of the protective partition is taken from this GPT, not from the length of the
+    /// writer: it covers the disk up to the sector of the backup GPT header, which is the last
+    /// sector of the disk. So the MBR can be written before or after the GPT, and on a new empty
+    /// file the boot code is left at zero. If this GPT was moved to a disk of another size, call
+    /// [`GPTHeader::update_from`] on its header first. The writer is not flushed: for a file or a
     /// device, call [`std::fs::File::sync_data`] afterwards if the MBR must be on disk before
     /// going further.
     ///
@@ -1713,19 +1716,16 @@ impl GPT {
     ///
     /// # Errors
     ///
-    /// The sector size has to be a power of two of at least 512 bytes, or
-    /// [`Error::InvalidSectorSize`] is returned.
-    ///
-    /// [`Error::NoSpaceLeft`] is returned if the writer is shorter than one sector, as a new empty
-    /// file is.
+    /// The sector size (the `sector_size` field) has to be a power of two of at least 512 bytes,
+    /// or [`Error::InvalidSectorSize`] is returned.
     ///
     /// [`Error::Io`] is returned if the writer cannot be read, as is the case of a file opened
     /// for writing only.
-    pub fn write_protective_mbr_into<W>(mut writer: &mut W, sector_size: u64) -> Result<()>
+    pub fn write_protective_mbr_into<W>(&self, mut writer: &mut W) -> Result<()>
     where
         W: Read + Write + Seek + ?Sized,
     {
-        Self::write_protective_mbr_into_impl(&mut writer, sector_size, false)
+        self.write_protective_mbr_into_impl(&mut writer, false)
     }
 
     /// This function writes a protective MBR in the first sector of the disk, the same way
@@ -1741,40 +1741,41 @@ impl GPT {
     ///
     /// # Errors
     ///
-    /// The sector size has to be a power of two of at least 512 bytes, or
-    /// [`Error::InvalidSectorSize`] is returned.
-    ///
-    /// [`Error::NoSpaceLeft`] is returned if the writer is shorter than one sector, as a new empty
-    /// file is.
+    /// The sector size (the `sector_size` field) has to be a power of two of at least 512 bytes,
+    /// or [`Error::InvalidSectorSize`] is returned.
     ///
     /// [`Error::Io`] is returned if the writer cannot be read, as is the case of a file opened
     /// for writing only.
-    pub fn write_bootable_protective_mbr_into<W>(mut writer: &mut W, sector_size: u64) -> Result<()>
+    pub fn write_bootable_protective_mbr_into<W>(&self, mut writer: &mut W) -> Result<()>
     where
         W: Read + Write + Seek + ?Sized,
     {
-        Self::write_protective_mbr_into_impl(&mut writer, sector_size, true)
+        self.write_protective_mbr_into_impl(&mut writer, true)
     }
 
-    fn write_protective_mbr_into_impl<W>(
-        writer: &mut W,
-        sector_size: u64,
-        bootable: bool,
-    ) -> Result<()>
+    fn write_protective_mbr_into_impl<W>(&self, writer: &mut W, bootable: bool) -> Result<()>
     where
         W: Read + Write + Seek + ?Sized,
     {
-        let sector_size_bytes = check_sector_size(sector_size)?;
-        let len = writer.seek(SeekFrom::End(0))?;
-        if len < sector_size {
-            return Err(Error::NoSpaceLeft);
-        }
-        // the protective partition covers every sector after the MBR, up to what fits in a u32
-        let n_sectors = u32::try_from(len / sector_size - 1).unwrap_or(u32::MAX);
+        let sector_size_bytes = check_sector_size(self.sector_size)?;
+        // NOTE: the backup header is in the last sector of the disk, and either header can be the
+        //       backup one depending on which copy the GPT was read from. The protective
+        //       partition covers every sector after the MBR, up to what fits in a u32.
+        let n_sectors =
+            u32::try_from(self.header.primary_lba.max(self.header.backup_lba)).unwrap_or(u32::MAX);
 
         let mut sector = vec![0; sector_size_bytes];
         writer.seek(SeekFrom::Start(0))?;
-        writer.read_exact(&mut sector)?;
+        // NOTE: a new file has no sector 0 yet, so the read may stop short.
+        let mut filled = 0;
+        while filled < sector.len() {
+            match writer.read(&mut sector[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
 
         // NOTE: UEFI requires the disk signature, the 2 bytes after it and the rest of a sector
         //       larger than 512 bytes to be zero; only the boot code is left to its owner.
@@ -2765,13 +2766,14 @@ mod test {
             assert_eq!(cur.get_ref(), &before, "the disk was written to");
 
             let before = cur.get_ref().clone();
-            match GPT::write_protective_mbr_into(&mut cur, ss) {
+            gpt.sector_size = ss;
+            match gpt.write_protective_mbr_into(&mut cur) {
                 Err(Error::InvalidSectorSize(x)) if x == ss => {}
                 x => panic!("unexpected result for write_protective_mbr_into with {ss}: {x:?}"),
             }
             assert_eq!(cur.get_ref(), &before, "the disk was written to");
 
-            match GPT::write_bootable_protective_mbr_into(&mut cur, ss) {
+            match gpt.write_bootable_protective_mbr_into(&mut cur) {
                 Err(Error::InvalidSectorSize(x)) if x == ss => {}
                 x => panic!(
                     "unexpected result for write_bootable_protective_mbr_into with {ss}: {x:?}"
@@ -2779,7 +2781,6 @@ mod test {
             }
             assert_eq!(cur.get_ref(), &before, "the disk was written to");
 
-            gpt.sector_size = ss;
             match gpt.write_into(&mut cur) {
                 Err(Error::InvalidSectorSize(x)) if x == ss => {}
                 x => panic!("unexpected result for GPT::write_into with {ss}: {x:?}"),
@@ -3006,12 +3007,17 @@ mod test {
         test(4096);
     }
 
+    fn mbr_sectors(data: &[u8]) -> u32 {
+        u32::from_le_bytes(data[458..462].try_into().unwrap())
+    }
+
     #[test]
     fn writing_protective_mbr() {
         fn test(ss: u64) {
             let data = vec![2; ss as usize * 100];
             let mut cur = io::Cursor::new(data);
-            GPT::write_protective_mbr_into(&mut cur, ss).unwrap();
+            let gpt = GPT::new_from(&mut cur, ss, [1; 16]).unwrap();
+            gpt.write_protective_mbr_into(&mut cur).unwrap();
             let data = cur.get_ref();
 
             assert_eq!(data[510], 0x55);
@@ -3021,15 +3027,8 @@ mod test {
             assert!(data[440..446].iter().all(|x| *x == 0));
             assert!(data[512..ss as usize].iter().all(|x| *x == 0));
             assert!(data[ss as usize..].iter().all(|x| *x == 2));
-
-            cur.seek(SeekFrom::Start(446 + 8)).unwrap();
-            let mut bytes = [0; 4];
-            cur.read_exact(&mut bytes).unwrap();
-            let first_lba = u32::from_le_bytes(bytes);
-            cur.read_exact(&mut bytes).unwrap();
-            let sectors = u32::from_le_bytes(bytes);
-            assert_eq!(first_lba, 1);
-            assert_eq!(sectors, 99);
+            assert_eq!(u32::from_le_bytes(data[454..458].try_into().unwrap()), 1);
+            assert_eq!(mbr_sectors(data), 99);
         }
 
         test(512);
@@ -3041,13 +3040,15 @@ mod test {
         fn test(ss: u64, bootable: bool) {
             let data = vec![2; ss as usize * 100];
             let mut expected = io::Cursor::new(data.clone());
+            let gpt = GPT::new_from(&mut expected, ss, [1; 16]).unwrap();
             let mut writer = WholeSectors::new(data, ss);
             if bootable {
-                GPT::write_bootable_protective_mbr_into(&mut expected, ss).unwrap();
-                GPT::write_bootable_protective_mbr_into(&mut writer, ss).unwrap();
+                gpt.write_bootable_protective_mbr_into(&mut expected)
+                    .unwrap();
+                gpt.write_bootable_protective_mbr_into(&mut writer).unwrap();
             } else {
-                GPT::write_protective_mbr_into(&mut expected, ss).unwrap();
-                GPT::write_protective_mbr_into(&mut writer, ss).unwrap();
+                gpt.write_protective_mbr_into(&mut expected).unwrap();
+                gpt.write_protective_mbr_into(&mut writer).unwrap();
             }
             assert_eq!(writer.cur.get_ref(), expected.get_ref());
             assert_eq!(expected.get_ref()[446], if bootable { 0x80 } else { 0x00 });
@@ -3060,25 +3061,60 @@ mod test {
     }
 
     #[test]
-    fn write_protective_mbr_into_writer_shorter_than_a_sector() {
-        for len in [0, 300, 511] {
-            let mut cur = io::Cursor::new(vec![0; len]);
-            assert!(matches!(
-                GPT::write_protective_mbr_into(&mut cur, 512).unwrap_err(),
-                Error::NoSpaceLeft
-            ));
-            assert!(matches!(
-                GPT::write_bootable_protective_mbr_into(&mut cur, 512).unwrap_err(),
-                Error::NoSpaceLeft
-            ));
-            assert_eq!(cur.get_ref().len(), len);
+    fn protective_mbr_before_or_after_the_gpt() {
+        fn test(path: &str, ss: u64) {
+            let source = fs::read(path).unwrap();
+            let mut gpt = GPT::read_from(&mut io::Cursor::new(&source), ss).unwrap();
+
+            let mut mbr_first = io::Cursor::new(Vec::new());
+            gpt.write_protective_mbr_into(&mut mbr_first).unwrap();
+            gpt.write_into(&mut mbr_first).unwrap();
+
+            let mut gpt_first = io::Cursor::new(Vec::new());
+            gpt.write_into(&mut gpt_first).unwrap();
+            gpt.write_protective_mbr_into(&mut gpt_first).unwrap();
+
+            assert_eq!(mbr_first.get_ref(), gpt_first.get_ref());
+            let len = gpt_first.get_ref().len() as u64;
+            assert_eq!(len, source.len() as u64);
+            assert_eq!(u64::from(mbr_sectors(gpt_first.get_ref())), len / ss - 1);
         }
 
-        let mut cur = io::Cursor::new(vec![0; 4095]);
-        assert!(matches!(
-            GPT::write_protective_mbr_into(&mut cur, 4096).unwrap_err(),
-            Error::NoSpaceLeft
-        ));
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn protective_mbr_from_a_backup_gpt() {
+        fn test(path: &str, ss: u64) {
+            let mut data = fs::read(path).unwrap();
+            data[ss as usize] = 0;
+            let mut cur = io::Cursor::new(data);
+            let gpt = GPT::read_from(&mut cur, ss).unwrap();
+            assert!(gpt.is_backup());
+
+            gpt.write_protective_mbr_into(&mut cur).unwrap();
+            let len = cur.get_ref().len() as u64;
+            assert_eq!(u64::from(mbr_sectors(cur.get_ref())), len / ss - 1);
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn protective_mbr_size_is_capped() {
+        let mut cur = io::Cursor::new(vec![0; 512 * 100]);
+        let mut gpt = GPT::new_from(&mut cur, 512, [1; 16]).unwrap();
+        for (backup_lba, expected) in [
+            (u64::from(u32::MAX) + 1, u32::MAX),
+            (u64::from(u32::MAX), u32::MAX),
+            (u64::from(u32::MAX) - 1, u32::MAX - 1),
+        ] {
+            gpt.header.backup_lba = backup_lba;
+            gpt.write_protective_mbr_into(&mut cur).unwrap();
+            assert_eq!(mbr_sectors(cur.get_ref()), expected);
+        }
     }
 
     #[test]
