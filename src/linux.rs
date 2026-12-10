@@ -22,6 +22,10 @@ const REREAD_ATTEMPTS: u32 = 10;
 const REREAD_FIRST_DELAY: Duration = Duration::from_millis(10);
 const REREAD_MAX_DELAY: Duration = Duration::from_millis(200);
 
+// TEST: switches off parts of the fix so CI shows which of them the tests need.
+const TEST_LOCK: bool = false;
+const TEST_RETRY: bool = false;
+
 /// An error that can happen while doing an ioctl call with a block device
 #[derive(Debug)]
 pub enum BlockError {
@@ -95,20 +99,24 @@ pub fn reread_partition_table(file: &mut fs::File) -> Result<(), BlockError> {
 
     // NOTE: a clone shares the open file description of `file`, so the lock is the caller's and
     //       is released when the guard drops the clone.
-    let mut locked = file.try_clone().map_err(BlockError::RereadTable)?;
-    let _lock = loop {
-        match Flock::lock(locked, FlockArg::LockExclusive) {
-            Ok(lock) => break lock,
-            Err((file, Errno::EINTR)) => locked = file,
-            Err((_, errno)) => return Err(BlockError::RereadTable(errno.into())),
-        }
+    let _lock = if TEST_LOCK {
+        let mut locked = file.try_clone().map_err(BlockError::RereadTable)?;
+        Some(loop {
+            match Flock::lock(locked, FlockArg::LockExclusive) {
+                Ok(lock) => break lock,
+                Err((file, Errno::EINTR)) => locked = file,
+                Err((_, errno)) => return Err(BlockError::RereadTable(errno.into())),
+            }
+        })
+    } else {
+        None
     };
 
     let mut attempt = 1;
     let mut delay = REREAD_FIRST_DELAY;
     loop {
         match unsafe { ioctl::blkrrpart(file.as_raw_fd()) } {
-            Err(Errno::EBUSY) if attempt < REREAD_ATTEMPTS => {
+            Err(Errno::EBUSY) if TEST_RETRY && attempt < REREAD_ATTEMPTS => {
                 thread::sleep(delay);
                 attempt += 1;
                 delay = (delay * 2).min(REREAD_MAX_DELAY);
