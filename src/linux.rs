@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod ioctl {
     use nix::{ioctl_none, ioctl_read_bad, request_code_none};
@@ -21,6 +21,8 @@ mod ioctl {
 const REREAD_ATTEMPTS: u32 = 10;
 const REREAD_FIRST_DELAY: Duration = Duration::from_millis(10);
 const REREAD_MAX_DELAY: Duration = Duration::from_millis(200);
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCK_POLL_DELAY: Duration = Duration::from_millis(20);
 
 /// An error that can happen while doing an ioctl call with a block device
 #[derive(Debug)]
@@ -90,15 +92,27 @@ fn check_block_device(file: &fs::File) -> Result<(), BlockError> {
 /// [systemd's block device locking](https://systemd.io/BLOCK_DEVICE_LOCKING/)). It then retries
 /// for about a second while the kernel answers `EBUSY`, so a partition that stays open, for
 /// example a mounted one, still fails with [`BlockError::RereadTable`].
+///
+/// The lock is waited for at most 10 seconds, after which the function fails with
+/// [`BlockError::RereadTable`] holding an [`io::ErrorKind::WouldBlock`] error. udev only holds it
+/// for the few milliseconds of a probe, so this only happens when something else keeps the disk
+/// locked, such as the caller itself through another [`fs::File`] of the same device. A caller
+/// that wants to keep udev away during the whole write can instead lock `file` itself, or a
+/// clone of it, with `LOCK_EX` before writing: the lock taken here then succeeds at once.
 pub fn reread_partition_table(file: &mut fs::File) -> Result<(), BlockError> {
     check_block_device(file)?;
 
     // NOTE: a clone shares the open file description of `file`, so the lock is the caller's and
     //       is released when the guard drops the clone.
     let mut locked = file.try_clone().map_err(BlockError::RereadTable)?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
     let _lock = loop {
-        match Flock::lock(locked, FlockArg::LockExclusive) {
+        match Flock::lock(locked, FlockArg::LockExclusiveNonblock) {
             Ok(lock) => break lock,
+            Err((file, Errno::EWOULDBLOCK)) if Instant::now() < deadline => {
+                thread::sleep(LOCK_POLL_DELAY);
+                locked = file;
+            }
             Err((file, Errno::EINTR)) => locked = file,
             Err((_, errno)) => return Err(BlockError::RereadTable(errno.into())),
         }

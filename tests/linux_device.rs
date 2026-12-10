@@ -3,11 +3,12 @@
 //! with `losetup -P` and runs these tests as root, one at a time since they share the device.
 #![cfg(all(target_os = "linux", feature = "nix"))]
 
-use gptman::linux::{get_sector_size, reread_partition_table};
+use gptman::linux::{get_sector_size, reread_partition_table, BlockError};
 use gptman::{GPTPartitionEntry, GPT};
 use nix::fcntl::{Flock, FlockArg};
 use std::env;
 use std::fs::{self, File, OpenOptions};
+use std::io;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
@@ -152,4 +153,46 @@ fn reread_after_each_write_while_udev_probes_the_disk() {
         reread_partition_table(&mut f).unwrap_or_else(|err| panic!("reread {i} failed: {err}"));
         assert_kernel_sees(&path, &gpt);
     }
+}
+
+#[test]
+#[ignore = "needs a Linux loop device and root, see .github/workflows/rust.yml"]
+fn reread_gives_up_when_the_disk_stays_locked() {
+    let (path, ss) = device();
+    let mut f = open(&path);
+    write_layout(&mut f, ss, &[(1, 8)]);
+
+    // Holds a shared lock through another file for longer than the 10 seconds that
+    // reread_partition_table waits for it.
+    let disk = path.clone();
+    let (ready, locked) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        let lock = Flock::lock(File::open(&disk).unwrap(), FlockArg::LockShared).unwrap();
+        ready.send(()).unwrap();
+        thread::sleep(Duration::from_secs(12));
+        drop(lock);
+    });
+    locked.recv().unwrap();
+
+    let start = Instant::now();
+    match reread_partition_table(&mut f) {
+        Err(BlockError::RereadTable(err)) if err.kind() == io::ErrorKind::WouldBlock => {}
+        other => panic!("the reread should have given up on the lock, got {other:?}"),
+    }
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    holder.join().unwrap();
+}
+
+#[test]
+#[ignore = "needs a Linux loop device and root, see .github/workflows/rust.yml"]
+fn reread_under_a_lock_the_caller_holds() {
+    let (path, ss) = device();
+    let mut f = open(&path);
+    let lock = Flock::lock(f.try_clone().unwrap(), FlockArg::LockExclusive).unwrap();
+    let gpt = write_layout(&mut f, ss, &[(2, 4), (10, 6)]);
+    let start = Instant::now();
+    reread_partition_table(&mut f).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(lock);
+    assert_kernel_sees(&path, &gpt);
 }

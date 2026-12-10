@@ -39,7 +39,7 @@ Added:
 
 Fixed:
 
-- `linux::reread_partition_table` often failed with `EBUSY` while udev probed the partitions of the disk: it now takes an exclusive `flock` on the device, which waits for udev as sfdisk does, and retries for about a second while the kernel answers `EBUSY`. The error message of `BlockError::RereadTable` now gives the cause (#159)
+- `linux::reread_partition_table` often failed with `EBUSY` while udev probed the partitions of the disk: it now takes an exclusive `flock` on the device, which waits for udev as sfdisk does but gives up after 10 seconds with a `WouldBlock` error, and retries for about a second while the kernel answers `EBUSY`. The error message of `BlockError::RereadTable` now gives the cause (#159)
 - `GPTHeader::generate_partition_entry_array_crc32` panicked on a header describing partition entries of a size other than 128, and on a `number_of_partition_entries` whose product with the entry size overflows a `u32`. Both now return an error (#149)
 - `GPTHeader::read_partitions` allocated and seeked according to `number_of_partition_entries` read straight from the disk, so a crafted header could request a multi-gigabyte allocation (#149)
 - `PartitionName::from` kept a name longer than 36 UTF-16 code units whole while writing only the first 36 to disk, so `as_str` could report a name the disk never holds. The name is now truncated to the 36 code units that are written (#150)
