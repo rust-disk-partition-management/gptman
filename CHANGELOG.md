@@ -29,8 +29,7 @@ Changed:
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` set the disk signature, the 2 bytes after it and the rest of a sector larger than 512 bytes to zero, as UEFI requires, instead of leaving them as they were (#152)
 - `GPTHeader::update_from` and the `new_from` functions return `Error::DiskTooSmall` on a disk too small to hold both copies of the GPT and one usable sector, and leave the header unchanged, instead of panicking on an empty or tiny disk or giving a first usable LBA past the last one. `update_from` no longer panics on a header with no partition entries (#153)
 - `GPTHeader::write_into`, `GPT::write_into`, `GPT::write_into_file` and `GPT::write_into_with_barrier` return `Error::InvalidPartitionEntryArrayLayout` before writing anything when the partition entry array of a copy would overlap the protective MBR, a header or the usable sectors, or when the usable sectors are empty. Growing `number_of_partition_entries` by hand used to make the array overwrite the backup header and the first usable sector; use `GPT::resize_partition_entry_array` instead (#153)
-- `Error::InvalidPartitionEntryArraySize` also reports a partition entry array below 16 KiB, for `GPT::resize_partition_entry_array`, and its message no longer says "too large" (#157)
-- `GPTHeader::update_from` and `GPT::resize_partition_entry_array` move the partition entry array of a primary copy back to LBA 2. `update_from` used to leave it where it was while putting the first usable LBA right after LBA 2 plus the array, which overlapped an array that did not start at LBA 2 (#157)
+- `GPTHeader::update_from` moves the partition entry array of a primary copy that did not start at LBA 2 back to LBA 2. It used to take such a copy for a backup one and move its array to the end of the disk (#157)
 - The layout check of the write functions also rejects a header that sits inside the usable sectors (#157)
 
 Added:
@@ -42,6 +41,7 @@ Added:
 - `Error::InvalidHeaderLocation`, returned for a header that was not read at the LBA it gives as its own (#158)
 - `Error::DiskTooSmall` and `Error::InvalidPartitionEntryArrayLayout` (#153)
 - Add `GPT::resize_partition_entry_array` to change the number of partition entries of a GPT, from 128 (the 16 KiB UEFI requires) up to 131 072 (16 MiB). It lays the GPT out again for the new array size, keeps every partition number, and changes nothing when a used entry would be dropped, the disk is too small or a partition would overlap the new arrays (#157)
+- `Error::InvalidPartitionEntryArraySize` also reports a partition entry array below 16 KiB, for `GPT::resize_partition_entry_array`, and its message no longer says "too large" (#157)
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)

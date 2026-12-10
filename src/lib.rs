@@ -3691,12 +3691,12 @@ mod test {
 
         let mut x = header.clone();
         x.last_usable_lba = x.backup_lba;
-        x.partition_entry_lba = 66;
+        x.partition_entry_lba = 2;
         check(&x);
 
         let mut x = header.clone();
         x.first_usable_lba = x.primary_lba;
-        x.partition_entry_lba = 66;
+        x.partition_entry_lba = 67;
         check(&x);
 
         // an empty array overlaps nothing, even where its start falls inside the usable sectors
