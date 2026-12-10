@@ -14,7 +14,7 @@ Breaking changes:
 - `PartitionName` no longer holds a `String`; it keeps the 36 UTF-16LE code units of the name alone (#150)
 - Sector sizes that are not a power of two of at least 512 bytes are now rejected with `Error::InvalidSectorSize` by every function that takes one, and by the `GPT` methods that use its `sector_size` field. A zero sector size used to panic, and a sector smaller than the 92-byte header silently wrote a truncated one (#137)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` are now methods on `&self` and no longer take a `sector_size` parameter: they take the sector size and the disk size from the GPT instead of the length of the writer. They also require `Read + Write + Seek` instead of `Write + Seek`, because they read the first sector before writing it back: a file must be opened for reading as well as writing, and a file opened with `File::create` now fails with `Error::Io` (#152)
-- Bump `nix` from 0.31 to 0.32: `BlockError::RereadTable` and `BlockError::GetSectorSize` of the `linux` module now hold a `nix::Error` of nix 0.32
+- Bump `nix` from 0.31 to 0.32: `BlockError::RereadTable` and `BlockError::GetSectorSize` of the `linux` module now hold a `nix::Error` of nix 0.32 (#159)
 
 Changed:
 
