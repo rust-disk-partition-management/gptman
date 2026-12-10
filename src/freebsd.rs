@@ -19,6 +19,10 @@ mod ioctl {
 /// the ioctl, usually `ENOTTY`.
 pub fn get_sector_size(file: &mut fs::File) -> io::Result<u64> {
     let mut sector_size = 0;
+    // SAFETY: the fd is open for as long as `file` is borrowed. `DIOCGSECTORSIZE` is an `_IOR`
+    // request that encodes the size of a `u_int`, and FreeBSD's `ioctl()` copies exactly that
+    // many bytes out to the pointer whatever the driver behind the fd does, so this is sound
+    // even when the file is not a disk device.
     unsafe { ioctl::diocgsectorsize(file.as_raw_fd(), &mut sector_size) }?;
     Ok(sector_size.into())
 }
