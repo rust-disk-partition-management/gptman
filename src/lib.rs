@@ -915,6 +915,18 @@ impl GPTPartitionEntry {
     }
 }
 
+/// The outcome of reading each copy of a GPT, as returned by [`GPT::probe`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct GPTProbe {
+    /// The GPT read from the primary copy, at the start of the disk.
+    pub primary: Result<GPT>,
+    /// The GPT read from the backup copy, at the end of the disk.
+    ///
+    /// Its header is the backup header, so [`GPT::is_backup`] returns `true` for it.
+    pub backup: Result<GPT>,
+}
+
 /// A type representing a GUID partition table including its partitions, the sector size of the
 /// disk and the alignment of the partitions to the sectors.
 ///
@@ -1027,47 +1039,16 @@ impl GPT {
     /// let gpt = gptman::GPT::read_from(&mut f, 512)
     ///     .expect("could not read the partition table");
     /// ```
-    pub fn read_from<R>(mut reader: &mut R, sector_size: u64) -> Result<GPT>
+    pub fn read_from<R>(reader: &mut R, sector_size: u64) -> Result<GPT>
     where
         R: Read + Seek + ?Sized,
     {
         use self::Error::*;
 
-        let sector_size_bytes = check_sector_size(sector_size)?;
+        check_sector_size(sector_size)?;
 
-        let primary: Result<(GPTHeader, Vec<GPTPartitionEntry>)> = (|| {
-            reader.seek(SeekFrom::Start(sector_size))?;
-            // The sector is read whole because some devices refuse partial reads. It is dropped
-            // before the partition entries are read, so it does not add to their peak memory.
-            let header = {
-                let mut sector = vec![0; sector_size_bytes];
-                reader.read_exact(&mut sector)?;
-                GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
-            };
-            let partitions = header.read_partitions(&mut reader, sector_size)?;
-            Ok((header, partitions))
-        })();
-
-        let (header, partitions) = primary.or_else(|primary_err| {
-            // The seeks are inside so that their errors are ranked against the primary's too.
-            let backup: Result<Option<(GPTHeader, Vec<GPTPartitionEntry>)>> = (|| {
-                let len = reader.seek(SeekFrom::End(0))?;
-                if len < sector_size {
-                    return Ok(None);
-                }
-
-                reader.seek(SeekFrom::Start((len / sector_size - 1) * sector_size))?;
-
-                let header = {
-                    let mut sector = vec![0; sector_size_bytes];
-                    reader.read_exact(&mut sector)?;
-                    GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
-                };
-                let partitions = header.read_partitions(&mut reader, sector_size)?;
-                Ok(Some((header, partitions)))
-            })();
-
-            match backup {
+        GPT::read_primary(reader, sector_size).or_else(|primary_err| {
+            match GPT::read_backup(reader, sector_size) {
                 Ok(Some(gpt)) => Ok(gpt),
                 // The device is shorter than a sector, so there is no GPT on it. Ranking would
                 // return the primary's I/O error for its short read instead.
@@ -1093,8 +1074,86 @@ impl GPT {
                     })
                 }
             }
-        })?;
+        })
+    }
 
+    /// Read both copies of the GPT on a reader and report the outcome of each one.
+    ///
+    /// Where [`GPT::read_from`] returns the first copy that can be read, this function always
+    /// reads both, so that a repair tool can tell which copy is damaged and rewrite it from the
+    /// other one with [`GPT::write_into`].
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned. Any other error is reported in the
+    /// [`GPTProbe`], for the copy it concerns.
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    /// ```
+    /// let mut f = std::fs::File::open("tests/fixtures/disk1.img")
+    ///     .expect("could not open disk");
+    /// let probe = gptman::GPT::probe(&mut f, 512)
+    ///     .expect("could not probe the disk");
+    ///
+    /// match (&probe.primary, &probe.backup) {
+    ///     (Ok(_), Ok(_)) => println!("both copies are valid"),
+    ///     (Err(err), Ok(_)) => println!("the primary GPT cannot be read ({err})"),
+    ///     (Ok(_), Err(err)) => println!("the backup GPT cannot be read ({err})"),
+    ///     (Err(_), Err(_)) => println!("neither copy can be read"),
+    /// }
+    /// ```
+    pub fn probe<R>(reader: &mut R, sector_size: u64) -> Result<GPTProbe>
+    where
+        R: Read + Seek + ?Sized,
+    {
+        check_sector_size(sector_size)?;
+
+        let primary = GPT::read_primary(reader, sector_size);
+        let backup = GPT::read_backup(reader, sector_size)
+            .and_then(|backup| backup.ok_or(Error::InvalidSignature));
+
+        Ok(GPTProbe { primary, backup })
+    }
+
+    fn read_primary<R>(reader: &mut R, sector_size: u64) -> Result<GPT>
+    where
+        R: Read + Seek + ?Sized,
+    {
+        GPT::read_copy_at(reader, sector_size, sector_size)
+    }
+
+    // Returns `None` on a device shorter than a sector, which has no last sector to hold a backup
+    // header. The seeks are made here so that their errors are reported as the backup's.
+    fn read_backup<R>(reader: &mut R, sector_size: u64) -> Result<Option<GPT>>
+    where
+        R: Read + Seek + ?Sized,
+    {
+        let len = reader.seek(SeekFrom::End(0))?;
+        if len < sector_size {
+            return Ok(None);
+        }
+
+        GPT::read_copy_at(reader, sector_size, (len / sector_size - 1) * sector_size).map(Some)
+    }
+
+    fn read_copy_at<R>(mut reader: &mut R, sector_size: u64, offset: u64) -> Result<GPT>
+    where
+        R: Read + Seek + ?Sized,
+    {
+        let sector_size_bytes = check_sector_size(sector_size)?;
+
+        reader.seek(SeekFrom::Start(offset))?;
+        // The sector is read whole because some devices refuse partial reads. It is dropped
+        // before the partition entries are read, so it does not add to their peak memory.
+        let header = {
+            let mut sector = vec![0; sector_size_bytes];
+            reader.read_exact(&mut sector)?;
+            GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
+        };
+        let partitions = header.read_partitions(&mut reader, sector_size)?;
         let align = GPT::find_alignment(&header, &partitions);
 
         Ok(GPT {
@@ -2160,6 +2219,82 @@ mod test {
 
         // a device shorter than a sector holds no GPT, even though reading the primary failed
         assert!(matches!(read(vec![0; 100]), Error::InvalidSignature));
+    }
+
+    #[test]
+    fn probe_reports_each_copy() {
+        fn test(path: &str, ss: u64) {
+            let disk = fs::read(path).unwrap();
+            let len = disk.len();
+            let primary = ss as usize;
+            let backup = len - ss as usize;
+            let expected = GPT::read_from(&mut io::Cursor::new(&disk), ss).unwrap();
+
+            let probe = GPT::probe(&mut io::Cursor::new(&disk), ss).unwrap();
+            assert_eq!(probe.primary.unwrap(), expected);
+            let gpt = probe.backup.unwrap();
+            assert!(gpt.is_backup());
+            assert_eq!(gpt.header.primary_lba, expected.header.backup_lba);
+            assert_eq!(gpt.partitions, expected.partitions);
+            assert_eq!(gpt.align, expected.align);
+
+            // a damaged primary copy does not hide the backup one, and the other way around
+            let mut data = disk.clone();
+            data[primary + 16] ^= 0xff;
+            let probe = GPT::probe(&mut io::Cursor::new(data), ss).unwrap();
+            assert!(matches!(probe.primary, Err(Error::InvalidChecksum(..))));
+            assert!(probe.backup.is_ok());
+
+            let mut data = disk.clone();
+            data[backup..].fill(0);
+            let probe = GPT::probe(&mut io::Cursor::new(data), ss).unwrap();
+            assert!(probe.primary.is_ok());
+            assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
+
+            let mut data = disk.clone();
+            data[primary + 16] ^= 0xff;
+            data[backup + 16] ^= 0xff;
+            let probe = GPT::probe(&mut io::Cursor::new(data), ss).unwrap();
+            assert!(matches!(probe.primary, Err(Error::InvalidChecksum(..))));
+            assert!(matches!(probe.backup, Err(Error::InvalidChecksum(..))));
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn probe_reports_the_errors_of_the_device() {
+        let disk = fs::read(DISK1).unwrap();
+        let len = disk.len() as u64;
+
+        let mut reader = Faulty {
+            cur: io::Cursor::new(disk.clone()),
+            refuse_seek_end: true,
+            refuse_reads: 0..0,
+        };
+        let probe = GPT::probe(&mut reader, 512).unwrap();
+        assert!(probe.primary.is_ok());
+        assert!(matches!(probe.backup, Err(Error::Io(_))));
+
+        let mut reader = Faulty {
+            cur: io::Cursor::new(disk),
+            refuse_seek_end: false,
+            refuse_reads: 512..1024,
+        };
+        let probe = GPT::probe(&mut reader, 512).unwrap();
+        assert!(matches!(probe.primary, Err(Error::Io(_))));
+        assert_eq!(probe.backup.unwrap().header.primary_lba, len / 512 - 1);
+
+        // a device shorter than a sector has no backup copy
+        let probe = GPT::probe(&mut io::Cursor::new(vec![0; 100]), 512).unwrap();
+        assert!(matches!(probe.primary, Err(Error::Io(_))));
+        assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
+
+        assert!(matches!(
+            GPT::probe(&mut io::Cursor::new(vec![0; 1024]), 0),
+            Err(Error::InvalidSectorSize(0))
+        ));
     }
 
     #[test]
