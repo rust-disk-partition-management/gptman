@@ -1695,8 +1695,9 @@ impl GPT {
     }
 
     /// This function writes a protective MBR in the first sector of the disk: bytes 446 to 511
-    /// are overwritten, and the rest of the sector (the boot code, the disk signature, and the
-    /// bytes beyond 512 on a disk with larger sectors) is kept as it is.
+    /// are overwritten, and only the boot code (bytes 0 to 439) is kept as it is. The disk
+    /// signature, the 2 bytes after it (440 to 445) and the rest of a sector larger than 512 bytes
+    /// are set to zero, as UEFI 2.10 §5.2.3 requires.
     ///
     /// The sector is read whole, patched in memory and written back in a single write, so that
     /// it works on devices that refuse to read or write partial sectors. This is why the writer
@@ -1704,7 +1705,9 @@ impl GPT {
     /// [`std::fs::OpenOptions`].
     ///
     /// The protective partition covers the whole disk, whose size is taken from the length of
-    /// the writer, so the GPT should be written first. The writer is not flushed.
+    /// the writer, so the GPT should be written first. The writer is not flushed: for a file or a
+    /// device, call [`std::fs::File::sync_data`] afterwards if the MBR must be on disk before
+    /// going further.
     ///
     /// See also: [`Self::write_bootable_protective_mbr_into`].
     ///
@@ -1772,6 +1775,11 @@ impl GPT {
         let mut sector = vec![0; sector_size_bytes];
         writer.seek(SeekFrom::Start(0))?;
         writer.read_exact(&mut sector)?;
+
+        // NOTE: UEFI requires the disk signature, the 2 bytes after it and the rest of a sector
+        //       larger than 512 bytes to be zero; only the boot code is left to its owner.
+        sector[440..446].fill(0);
+        sector[512..].fill(0);
 
         // partition 1
         sector[446] = if bootable { 0x80 } else { 0x00 };
@@ -3009,11 +3017,10 @@ mod test {
             assert_eq!(data[510], 0x55);
             assert_eq!(data[511], 0xaa);
             assert_eq!(data[446 + 4], 0xee);
-            for (i, x) in data.iter().enumerate() {
-                if !(446..512).contains(&i) {
-                    assert_eq!(*x, 2);
-                }
-            }
+            assert!(data[..440].iter().all(|x| *x == 2));
+            assert!(data[440..446].iter().all(|x| *x == 0));
+            assert!(data[512..ss as usize].iter().all(|x| *x == 0));
+            assert!(data[ss as usize..].iter().all(|x| *x == 2));
 
             cur.seek(SeekFrom::Start(446 + 8)).unwrap();
             let mut bytes = [0; 4];
