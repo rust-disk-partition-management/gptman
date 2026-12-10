@@ -1,7 +1,11 @@
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use std::fs;
 use std::io;
-use std::os::linux::fs::MetadataExt;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
+use std::thread;
+use std::time::Duration;
 
 mod ioctl {
     use nix::{ioctl_none, ioctl_read_bad, request_code_none};
@@ -14,8 +18,9 @@ mod ioctl {
     ioctl_none!(blkrrpart, 0x12, 95);
 }
 
-const S_IFMT: u32 = 0o170_000;
-const S_IFBLK: u32 = 0o60_000;
+const REREAD_ATTEMPTS: u32 = 10;
+const REREAD_FIRST_DELAY: Duration = Duration::from_millis(10);
+const REREAD_MAX_DELAY: Duration = Duration::from_millis(200);
 
 /// An error that can happen while doing an ioctl call with a block device
 #[derive(Debug)]
@@ -23,9 +28,9 @@ pub enum BlockError {
     /// An error that occurs when the metadata of the input file couldn't be retrieved
     Metadata(io::Error),
     /// An error that occurs when the partition table could not be reloaded by the OS
-    RereadTable(nix::Error),
+    RereadTable(io::Error),
     /// An error that occurs when the sector size could not be retrieved from the OS
-    GetSectorSize(nix::Error),
+    GetSectorSize(io::Error),
     /// An error that occurs when an invalid return code has been received from an ioctl call
     InvalidReturnValue(i32),
     /// An error that occurs when the file provided is not a block device
@@ -36,7 +41,9 @@ impl core::fmt::Display for BlockError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             BlockError::Metadata(_) => f.write_str("failed to get metadata of device fd"),
-            BlockError::RereadTable(_) => f.write_str("failed to reload partition table of device"),
+            BlockError::RereadTable(err) => {
+                write!(f, "failed to reload partition table of device: {err}")
+            }
             BlockError::GetSectorSize(err) => {
                 write!(f, "failed to get the sector size of device: {err}")
             }
@@ -51,8 +58,9 @@ impl core::fmt::Display for BlockError {
 impl core::error::Error for BlockError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            BlockError::Metadata(err) => Some(err),
-            BlockError::RereadTable(err) => Some(err),
+            BlockError::Metadata(err)
+            | BlockError::RereadTable(err)
+            | BlockError::GetSectorSize(err) => Some(err),
             _ => None,
         }
     }
@@ -64,24 +72,51 @@ impl From<io::Error> for BlockError {
     }
 }
 
-impl From<nix::Error> for BlockError {
-    fn from(err: nix::Error) -> BlockError {
-        BlockError::RereadTable(err)
+fn check_block_device(file: &fs::File) -> Result<(), BlockError> {
+    let metadata = file.metadata().map_err(BlockError::Metadata)?;
+    if metadata.file_type().is_block_device() {
+        Ok(())
+    } else {
+        Err(BlockError::NotBlock)
     }
 }
 
 /// Makes an ioctl call to make the OS reread the partition table of a block device
+///
+/// The kernel refuses to reread the partition table while a partition of the disk is open, and
+/// systemd-udevd opens the partitions to probe them after every change of the disk. Like sfdisk,
+/// this function waits for udev by taking an exclusive `flock` on the device, which udev holds
+/// shared while it works on the disk (see
+/// [systemd's block device locking](https://systemd.io/BLOCK_DEVICE_LOCKING/)). It then retries
+/// for about a second while the kernel answers `EBUSY`, so a partition that stays open, for
+/// example a mounted one, still fails with [`BlockError::RereadTable`].
 pub fn reread_partition_table(file: &mut fs::File) -> Result<(), BlockError> {
-    let metadata = file.metadata().map_err(BlockError::Metadata)?;
+    check_block_device(file)?;
 
-    if metadata.st_mode() & S_IFMT == S_IFBLK {
-        match unsafe { ioctl::blkrrpart(file.as_raw_fd()) } {
-            Err(err) => Err(BlockError::RereadTable(err)),
-            Ok(0) => Ok(()),
-            Ok(r) => Err(BlockError::InvalidReturnValue(r)),
+    // NOTE: a clone shares the open file description of `file`, so the lock is the caller's and
+    //       is released when the guard drops the clone.
+    let mut locked = file.try_clone().map_err(BlockError::RereadTable)?;
+    let _lock = loop {
+        match Flock::lock(locked, FlockArg::LockExclusive) {
+            Ok(lock) => break lock,
+            Err((file, Errno::EINTR)) => locked = file,
+            Err((_, errno)) => return Err(BlockError::RereadTable(errno.into())),
         }
-    } else {
-        Err(BlockError::NotBlock)
+    };
+
+    let mut attempt = 1;
+    let mut delay = REREAD_FIRST_DELAY;
+    loop {
+        match unsafe { ioctl::blkrrpart(file.as_raw_fd()) } {
+            Err(Errno::EBUSY) if attempt < REREAD_ATTEMPTS => {
+                thread::sleep(delay);
+                attempt += 1;
+                delay = (delay * 2).min(REREAD_MAX_DELAY);
+            }
+            Err(err) => return Err(BlockError::RereadTable(err.into())),
+            Ok(0) => return Ok(()),
+            Ok(r) => return Err(BlockError::InvalidReturnValue(r)),
+        }
     }
 }
 
@@ -92,16 +127,12 @@ pub fn reread_partition_table(file: &mut fs::File) -> Result<(), BlockError> {
 /// reports success (0) but writes a negative value, the function will default to 512 bytes to ensure stability.
 /// This is a safeguard against unexpected system behavior.
 pub fn get_sector_size(file: &mut fs::File) -> Result<u64, BlockError> {
-    let metadata = file.metadata().map_err(BlockError::Metadata)?;
+    check_block_device(file)?;
     let mut sector_size = 512;
 
-    if metadata.st_mode() & S_IFMT == S_IFBLK {
-        match unsafe { ioctl::blksszget(file.as_raw_fd(), &mut sector_size) } {
-            Err(err) => Err(BlockError::GetSectorSize(err)),
-            Ok(0) => Ok(sector_size.try_into().unwrap_or(512)),
-            Ok(r) => Err(BlockError::InvalidReturnValue(r)),
-        }
-    } else {
-        Err(BlockError::NotBlock)
+    match unsafe { ioctl::blksszget(file.as_raw_fd(), &mut sector_size) } {
+        Err(err) => Err(BlockError::GetSectorSize(err.into())),
+        Ok(0) => Ok(sector_size.try_into().unwrap_or(512)),
+        Ok(r) => Err(BlockError::InvalidReturnValue(r)),
     }
 }
