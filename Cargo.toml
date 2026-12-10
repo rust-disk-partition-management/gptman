@@ -19,7 +19,7 @@ name = "gptman"
 [features]
 default = [ "nix" ]
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["fs", "ioctl"], optional = true }
 
 [dev-dependencies]

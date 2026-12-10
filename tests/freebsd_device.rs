@@ -1,9 +1,10 @@
 //! Reads and writes a GPT on a FreeBSD disk device, which refuses any read or write that is not
 //! whole sectors on a sector boundary. The `freebsd` job of `.github/workflows/rust.yml` creates
 //! the device and runs these tests.
-#![cfg(target_os = "freebsd")]
+#![cfg(all(target_os = "freebsd", feature = "nix"))]
 
-use gptman::GPT;
+use gptman::freebsd::get_sector_size;
+use gptman::{GPTPartitionEntry, GPT};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -12,15 +13,12 @@ fn device() -> (File, u64) {
     // NOTE: a missing variable fails the test instead of skipping it, so that a broken job
     //       cannot pass without testing anything.
     let path = env::var("GPTMAN_TEST_DEVICE").expect("GPTMAN_TEST_DEVICE must name a device");
-    let sector_size = env::var("GPTMAN_TEST_SECTOR_SIZE")
-        .expect("GPTMAN_TEST_SECTOR_SIZE must be the sector size of the device")
-        .parse()
-        .unwrap();
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
         .unwrap();
+    let sector_size = get_sector_size(&mut file).unwrap();
     (file, sector_size)
 }
 
@@ -36,6 +34,8 @@ fn read_and_write_a_gpt_on_a_device() {
         "seeking to the end of the device did not give its size"
     );
 
+    // gpart wrote the GPT for the sector size of the device, and find_from finds it by trying
+    // each sector size in turn, so this checks get_sector_size against gpart.
     let mut gpt = GPT::find_from(&mut f).unwrap();
     assert_eq!(gpt.sector_size, ss);
     assert!(gpt.is_primary());
@@ -62,9 +62,20 @@ fn read_and_write_a_gpt_on_a_device() {
     assert!(backup.is_backup());
     assert_eq!(backup[1], gpt[1]);
 
-    // Restore both copies, so that gpart can check them after this test.
+    // Restore both copies with a second partition, so that gpart can check after this test that
+    // GEOM picked up the table gptman wrote: the job looks for this exact start and size.
+    gpt[2] = GPTPartitionEntry {
+        unique_partition_guid: [0x42; 16],
+        starting_lba: 32 * 1024 * 1024 / ss,
+        ending_lba: 40 * 1024 * 1024 / ss - 1,
+        ..gpt[1]
+    };
     gpt.write_into_file(&mut f).unwrap();
-    assert_eq!(GPT::read_from(&mut f, ss).unwrap(), gpt);
+    // The alignment is derived from the partitions when a GPT is read, so the copy read back is
+    // compared partition by partition: the in-memory alignment keeps the value of one partition.
+    let read = GPT::read_from(&mut f, ss).unwrap();
+    assert_eq!(read.header, gpt.header);
+    assert!(read.iter().eq(gpt.iter()));
 
     gpt.write_protective_mbr_into(&mut f).unwrap();
     f.sync_data().unwrap();

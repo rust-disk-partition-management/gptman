@@ -12,6 +12,10 @@ use std::ops::{Index, IndexMut, RangeInclusive};
 #[cfg(all(target_os = "linux", feature = "nix"))]
 pub mod linux;
 
+/// FreeBSD specific helpers
+#[cfg(all(target_os = "freebsd", feature = "nix"))]
+pub mod freebsd;
+
 mod crc32;
 
 const DEFAULT_ALIGN: u64 = 2048;
