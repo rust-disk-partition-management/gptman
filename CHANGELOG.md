@@ -32,6 +32,7 @@ Added:
 - `Error::InvalidPartitionEntrySize`, `Error::InvalidPartitionEntryArraySize` and `Error::InvalidPartitionEntryCount` (#149)
 - `Error::InvalidSectorSize` (#137)
 - Add `GPT::probe`, which reads both copies of the GPT and returns the outcome of each one in a `GPTProbe`, so a repair tool can tell which copy is damaged and rewrite it from the other one (#158)
+- `Error::InvalidHeaderLocation`, returned by `GPT::read_from`, `GPT::find_from` and `GPT::probe` for a header that was not read at the LBA it gives as its own, as UEFI requires them to check (#158)
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)

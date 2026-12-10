@@ -80,6 +80,11 @@ pub enum Error {
     ///
     /// The argument is the sector size (in bytes) that was given.
     InvalidSectorSize(u64),
+    /// An error that occurs when a header was not read at the LBA it gives as its own.
+    ///
+    /// The first argument is the LBA the header gives (`primary_lba`), the second the LBA it was
+    /// read at.
+    InvalidHeaderLocation(u64, u64),
 }
 
 impl core::fmt::Display for Error {
@@ -121,6 +126,10 @@ impl core::fmt::Display for Error {
             Error::PartitionNotFound => f.write_str("partition not found"),
             Error::Overflow => f.write_str("an arithmetic operation overflowed"),
             Error::InvalidSectorSize(size) => write!(f, "invalid sector size: {size}"),
+            Error::InvalidHeaderLocation(found, expected) => write!(
+                f,
+                "the header says it is at LBA {found} but was read at LBA {expected}"
+            ),
         }
     }
 }
@@ -921,9 +930,11 @@ impl GPTPartitionEntry {
 pub struct GPTProbe {
     /// The GPT read from the primary copy, at the start of the disk.
     pub primary: Result<GPT>,
-    /// The GPT read from the backup copy, at the end of the disk.
+    /// The GPT read from the backup copy, at the end of the disk or, failing that, where the
+    /// primary header says it is.
     ///
-    /// Its header is the backup header, so [`GPT::is_backup`] returns `true` for it.
+    /// Its header is the backup header, so [`GPT::is_backup`] returns `true` for it, and its
+    /// `primary_lba` is the LBA it was read at.
     pub backup: Result<GPT>,
 }
 
@@ -1083,6 +1094,16 @@ impl GPT {
     /// reads both, so that a repair tool can tell which copy is damaged and rewrite it from the
     /// other one with [`GPT::write_into`].
     ///
+    /// The backup is looked for in the last sector of the disk and, when no valid backup is found
+    /// there, at the `backup_lba` given by a valid primary header. A backup found there but not in
+    /// the last sector, whose `header.primary_lba` is not the last LBA, is valid but misplaced:
+    /// the disk has grown since the GPT was written. [`GPT::write_into`] writes the copies where
+    /// the header says they are, so moving the backup to the end of the disk takes
+    /// [`GPTHeader::update_from`] before [`GPT::write_into`].
+    ///
+    /// The two copies are not compared: two valid copies that describe different partitions or
+    /// disk GUIDs are both returned as `Ok`, and comparing them is left to the caller.
+    ///
     /// # Errors
     ///
     /// The sector size has to be a power of two of at least 512 bytes, or
@@ -1112,8 +1133,20 @@ impl GPT {
         check_sector_size(sector_size)?;
 
         let primary = GPT::read_primary(reader, sector_size);
-        let backup = GPT::read_backup(reader, sector_size)
-            .and_then(|backup| backup.ok_or(Error::InvalidSignature));
+        let (last_lba, backup) = match GPT::last_lba(reader, sector_size) {
+            Ok(Some(lba)) => (Some(lba), GPT::read_copy_at(reader, sector_size, lba)),
+            Ok(None) => (None, Err(Error::InvalidSignature)),
+            Err(err) => (None, Err(err)),
+        };
+        // LBAs 0 and 1 hold the protective MBR and the primary header, never a backup.
+        let backup = match (&primary, last_lba, backup) {
+            (Ok(primary), Some(last_lba), Err(err))
+                if primary.header.backup_lba > 1 && primary.header.backup_lba != last_lba =>
+            {
+                GPT::read_copy_at(reader, sector_size, primary.header.backup_lba).or(Err(err))
+            }
+            (.., backup) => backup,
+        };
 
         Ok(GPTProbe { primary, backup })
     }
@@ -1122,7 +1155,7 @@ impl GPT {
     where
         R: Read + Seek + ?Sized,
     {
-        GPT::read_copy_at(reader, sector_size, sector_size)
+        GPT::read_copy_at(reader, sector_size, 1)
     }
 
     // Returns `None` on a device shorter than a sector, which has no last sector to hold a backup
@@ -1131,28 +1164,36 @@ impl GPT {
     where
         R: Read + Seek + ?Sized,
     {
-        let len = reader.seek(SeekFrom::End(0))?;
-        if len < sector_size {
-            return Ok(None);
-        }
-
-        GPT::read_copy_at(reader, sector_size, (len / sector_size - 1) * sector_size).map(Some)
+        GPT::last_lba(reader, sector_size)?
+            .map(|lba| GPT::read_copy_at(reader, sector_size, lba))
+            .transpose()
     }
 
-    fn read_copy_at<R>(mut reader: &mut R, sector_size: u64, offset: u64) -> Result<GPT>
+    fn last_lba<R>(reader: &mut R, sector_size: u64) -> Result<Option<u64>>
     where
         R: Read + Seek + ?Sized,
     {
-        let sector_size_bytes = check_sector_size(sector_size)?;
+        let len = reader.seek(SeekFrom::End(0))?;
+        Ok((len / sector_size).checked_sub(1))
+    }
 
+    // The callers have checked the sector size with `check_sector_size`, so it fits in a `usize`.
+    fn read_copy_at<R>(mut reader: &mut R, sector_size: u64, lba: u64) -> Result<GPT>
+    where
+        R: Read + Seek + ?Sized,
+    {
+        let offset = lba.checked_mul(sector_size).ok_or(Error::Overflow)?;
         reader.seek(SeekFrom::Start(offset))?;
         // The sector is read whole because some devices refuse partial reads. It is dropped
         // before the partition entries are read, so it does not add to their peak memory.
         let header = {
-            let mut sector = vec![0; sector_size_bytes];
+            let mut sector = vec![0; sector_size as usize];
             reader.read_exact(&mut sector)?;
             GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
         };
+        if header.primary_lba != lba {
+            return Err(Error::InvalidHeaderLocation(header.primary_lba, lba));
+        }
         let partitions = header.read_partitions(&mut reader, sector_size)?;
         let align = GPT::find_alignment(&header, &partitions);
 
@@ -2295,6 +2336,55 @@ mod test {
             GPT::probe(&mut io::Cursor::new(vec![0; 1024]), 0),
             Err(Error::InvalidSectorSize(0))
         ));
+    }
+
+    #[test]
+    fn probe_finds_the_backup_of_a_grown_disk() {
+        fn test(path: &str, ss: u64) {
+            let mut disk = fs::read(path).unwrap();
+            let old_last_lba = disk.len() as u64 / ss - 1;
+            let old_backup = disk.len() - ss as usize;
+            disk.resize(disk.len() + 1024 * 1024, 0);
+
+            let probe = GPT::probe(&mut io::Cursor::new(&disk), ss).unwrap();
+            assert!(probe.primary.is_ok());
+            let backup = probe.backup.unwrap();
+            assert!(backup.is_backup());
+            assert_eq!(backup.header.primary_lba, old_last_lba);
+
+            // a damaged backup is reported with the error of the last sector
+            disk[old_backup + 16] ^= 0xff;
+            let probe = GPT::probe(&mut io::Cursor::new(&disk), ss).unwrap();
+            assert!(probe.primary.is_ok());
+            assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
+    }
+
+    #[test]
+    fn a_header_read_elsewhere_than_its_lba_is_invalid() {
+        fn test(path: &str, ss: u64) {
+            let mut disk = fs::read(path).unwrap();
+            let ss_bytes = ss as usize;
+            let backup = disk.len() - ss_bytes;
+            disk.copy_within(backup.., ss_bytes);
+
+            let probe = GPT::probe(&mut io::Cursor::new(&disk), ss).unwrap();
+            assert!(matches!(
+                probe.primary,
+                Err(Error::InvalidHeaderLocation(found, 1)) if found == (backup / ss_bytes) as u64
+            ));
+            assert!(probe.backup.is_ok());
+
+            assert!(GPT::read_from(&mut io::Cursor::new(&disk), ss)
+                .unwrap()
+                .is_backup());
+        }
+
+        test(DISK1, 512);
+        test(DISK2, 4096);
     }
 
     #[test]
