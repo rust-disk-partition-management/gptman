@@ -57,3 +57,35 @@ jobs:
 
       - run: cargo clippy --all --tests --all-features -- -D warnings
         if: github.event_name == 'pull_request' && matrix.lint
+
+  freebsd:
+    # FreeBSD refuses to read or write anything that is not whole sectors on a sector boundary of
+    # a disk, so the tests run against a memory disk of each sector size.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Test in FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.1"
+          usesh: true
+          prepare: pkg install -y rust
+          run: |
+            set -ex
+            freebsd-version
+            rustc --version
+            cargo test --workspace
+            for ss in 512 4096; do
+              md=$(mdconfig -a -t swap -s 64m -S $ss)
+              gpart create -s gpt $md
+              gpart add -t freebsd-ufs -s 16m $md
+              GPTMAN_TEST_DEVICE=/dev/$md GPTMAN_TEST_SECTOR_SIZE=$ss \
+                cargo test --test freebsd_device -- --ignored
+              # GEOM tastes the device again once the test closes it, so gpart reads what
+              # gptman wrote last.
+              gpart show $md
+              if gpart list $md | grep CORRUPT; then exit 1; fi
+              mdconfig -d -u $md
+            done

@@ -32,6 +32,7 @@ Added:
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)
+- Test reading and writing a GPT on FreeBSD memory disks with 512- and 4096-byte sectors in CI (#156)
 
 Fixed:
 
