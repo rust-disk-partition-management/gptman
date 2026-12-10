@@ -121,6 +121,8 @@ pub fn reread_partition_table(file: &mut fs::File) -> Result<(), BlockError> {
     let mut attempt = 1;
     let mut delay = REREAD_FIRST_DELAY;
     loop {
+        // SAFETY: the fd is open for as long as `file` is borrowed, and BLKRRPART takes no
+        // argument, so the kernel writes no memory of this process.
         match unsafe { ioctl::blkrrpart(file.as_raw_fd()) } {
             Err(Errno::EBUSY) if attempt < REREAD_ATTEMPTS => {
                 thread::sleep(delay);
@@ -144,6 +146,11 @@ pub fn get_sector_size(file: &mut fs::File) -> Result<u64, BlockError> {
     check_block_device(file)?;
     let mut sector_size = 512;
 
+    // SAFETY: the fd is open for as long as `file` is borrowed. BLKSSZGET is a "bad" ioctl whose
+    // request number does not encode the size of its argument, so the kernel only writes the one
+    // `c_int` that `sector_size` holds because `check_block_device` made sure this is a block
+    // device: a character device driver could reuse the same number and write anything there.
+    // That check is required for soundness, not only for a better error.
     match unsafe { ioctl::blksszget(file.as_raw_fd(), &mut sector_size) } {
         Err(err) => Err(BlockError::GetSectorSize(err.into())),
         Ok(0) => Ok(sector_size.try_into().unwrap_or(512)),
