@@ -96,8 +96,6 @@ jobs:
     # running. The tests run as root through the runner, and one at a time since they share the
     # device.
     runs-on: ubuntu-latest
-    env:
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -112,7 +110,8 @@ jobs:
             truncate -s 64M disk.img
             # Without -P the loop device has no partitions and BLKRRPART fails with EINVAL.
             dev=$(sudo losetup -f --show -P -b $ss disk.img)
-            GPTMAN_TEST_DEVICE=$dev GPTMAN_TEST_SECTOR_SIZE=$ss \
+            # sudo -E drops these on the runner, so env sets them for the test binary itself.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env GPTMAN_TEST_DEVICE=$dev GPTMAN_TEST_SECTOR_SIZE=$ss" \
               cargo test --test linux_device -- --ignored --test-threads=1
             sudo sfdisk --dump $dev
             sudo losetup -d $dev
