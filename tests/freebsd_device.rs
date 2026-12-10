@@ -66,7 +66,7 @@ fn read_and_write_a_gpt_on_a_device() {
     // GEOM picked up the table gptman wrote: the job looks for this exact start and size.
     gpt[2] = GPTPartitionEntry {
         unique_partition_guid: [0x42; 16],
-        starting_lba: 32 * 1024 * 1024 / ss,
+        starting_lba: 24 * 1024 * 1024 / ss,
         ending_lba: 40 * 1024 * 1024 / ss - 1,
         ..gpt[1]
     };
