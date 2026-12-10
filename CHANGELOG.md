@@ -13,6 +13,7 @@ Breaking changes:
 - Remove `PartitionName::as_str`, which has no replacement: a `&str` cannot borrow into `[u16; 36]`, so use `Display`, `to_string` or `format!` to print a name (#150)
 - `PartitionName` no longer holds a `String`; it keeps the 36 UTF-16LE code units of the name alone (#150)
 - Sector sizes that are not a power of two of at least 512 bytes are now rejected with `Error::InvalidSectorSize` by every function that takes one, and by the `GPT` methods that use its `sector_size` field. A zero sector size used to panic, and a sector smaller than the 92-byte header silently wrote a truncated one (#137)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` are now methods on `&self` and no longer take a `sector_size` parameter: they take the sector size and the disk size from the GPT instead of the length of the writer. They also require `Read + Write + Seek` instead of `Write + Seek`, because they read the first sector before writing it back: a file must be opened for reading as well as writing, and a file opened with `File::create` now fails with `Error::Io` (#152)
 
 Changed:
 
@@ -23,6 +24,7 @@ Changed:
 - `PartitionName` is 72 bytes, the size of the name field of a partition entry, and `GPTPartitionEntry` is 128 bytes, the size the specification gives it, against 96 and 152 before: a 128-entry table takes 16 KiB instead of 19 KiB (#150)
 - Remove the `homepage` field of `Cargo.toml`, which held the same URL as `repository`, where cargo warns about it since 1.101 (#150)
 - Write whole sectors only: the partition entry array is written in a single write and the reserved bytes that follow the GPT header in its sector are now zeroed, as required by UEFI (#137)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` set the disk signature, the 2 bytes after it and the rest of a sector larger than 512 bytes to zero, as UEFI requires, instead of leaving them as they were (#152)
 
 Added:
 
@@ -44,6 +46,9 @@ Fixed:
 - Fix `GPT::write_into` possibly leaving the disk with no valid partition table if the write is interrupted: the copy of the GPT that was not read is now written first and the writer is flushed after each copy (#137)
 - Read whole sectors only: `GPT::read_from` and `GPT::find_from` read the whole sector of the GPT header, and `GPTHeader::read_partitions` reads the last sector of the partition entry array whole even when the array ends before it, so they work on devices that refuse to read partial sectors (#148)
 - `GPT::find_from` now also tries a sector size of 4096 when reading with a sector size of 512 fails only with I/O errors, as it does on a disk with 4096-byte sectors that refuses partial sector reads, and returns the error of the first attempt if the second finds no GPT or fails with I/O errors too, or the error of the second if it found a damaged GPT (#148)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` write the first sector in a single whole-sector write instead of seven small writes from byte 446, so they work on devices that refuse partial sector writes. The boot code is still kept (#152)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` panicked on a writer shorter than one sector, such as a new empty file; they now work on one, before or after the GPT is written (#151, #152)
+- Test that `GPT::write_into` on a new empty file writes a GPT that reads back whole, with a valid backup copy (#151, #152)
 
 ## v3.1.1 (2026-04-28)
 
