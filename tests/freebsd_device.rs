@@ -44,7 +44,13 @@ fn read_and_write_a_gpt_on_a_device() {
     let mut header = gpt.header.clone();
     header.update_from(&mut f, ss).unwrap();
     assert_eq!(header.backup_lba, gpt.header.backup_lba);
-    assert_eq!(header.last_usable_lba, gpt.header.last_usable_lba);
+    // gpart rounds the end of the usable area down to 4 KiB, gptman does not
+    let array_sectors = (128 * 128_u64).div_ceil(ss);
+    assert_eq!(
+        header.last_usable_lba,
+        header.backup_lba - array_sectors - 1
+    );
+    assert!(gpt.header.last_usable_lba <= header.last_usable_lba);
 
     gpt.write_into_file(&mut f).unwrap();
     assert_eq!(GPT::read_from(&mut f, ss).unwrap(), gpt);
