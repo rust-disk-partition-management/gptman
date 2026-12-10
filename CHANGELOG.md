@@ -13,6 +13,7 @@ Breaking changes:
 - Remove `PartitionName::as_str`, which has no replacement: a `&str` cannot borrow into `[u16; 36]`, so use `Display`, `to_string` or `format!` to print a name (#150)
 - `PartitionName` no longer holds a `String`; it keeps the 36 UTF-16LE code units of the name alone (#150)
 - Sector sizes that are not a power of two of at least 512 bytes are now rejected with `Error::InvalidSectorSize` by every function that takes one, and by the `GPT` methods that use its `sector_size` field. A zero sector size used to panic, and a sector smaller than the 92-byte header silently wrote a truncated one (#137)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` require `Read + Write + Seek` instead of `Write + Seek`: they read the first sector before writing it back, so a file must be opened for reading as well as writing, and a file opened with `File::create` now fails with `Error::Io` (#152)
 
 Changed:
 
@@ -44,6 +45,9 @@ Fixed:
 - Fix `GPT::write_into` possibly leaving the disk with no valid partition table if the write is interrupted: the copy of the GPT that was not read is now written first and the writer is flushed after each copy (#137)
 - Read whole sectors only: `GPT::read_from` and `GPT::find_from` read the whole sector of the GPT header, and `GPTHeader::read_partitions` reads the last sector of the partition entry array whole even when the array ends before it, so they work on devices that refuse to read partial sectors (#148)
 - `GPT::find_from` now also tries a sector size of 4096 when reading with a sector size of 512 fails only with I/O errors, as it does on a disk with 4096-byte sectors that refuses partial sector reads, and returns the error of the first attempt if the second finds no GPT or fails with I/O errors too, or the error of the second if it found a damaged GPT (#148)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` write the first sector in a single whole-sector write instead of seven small writes from byte 446, so they work on devices that refuse partial sector writes. The rest of the sector, such as the boot code, is still kept (#152)
+- `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` panicked on a writer shorter than one sector, such as a new empty file; they now return `Error::NoSpaceLeft` (#151, #152)
+- Test that `GPT::write_into` on a new empty file writes a GPT that reads back whole, with a valid backup copy (#151, #152)
 
 ## v3.1.1 (2026-04-28)
 
