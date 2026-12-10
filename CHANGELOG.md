@@ -36,8 +36,8 @@ Added:
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)
 - Test reading and writing a GPT on FreeBSD memory disks with 512- and 4096-byte sectors in CI (#156)
-- Add the `freebsd` module, with `freebsd::get_sector_size` to get the sector size of a FreeBSD disk device; the `nix` feature now builds on FreeBSD too
-- Document the supported platforms in the README
+- Add the `freebsd` module, with `freebsd::get_sector_size` to get the sector size of a FreeBSD disk device; the `nix` feature now builds on FreeBSD too (#160)
+- Document the supported platforms in the README (#160)
 
 Fixed:
 
