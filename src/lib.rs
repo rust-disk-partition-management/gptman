@@ -844,7 +844,8 @@ impl GPTPartitionEntry {
     ///
     /// # Errors
     ///
-    /// This function will return an error if the `ending_lba` is lesser than the `starting_lba`.
+    /// This function will return an error if the `ending_lba` is lesser than the `starting_lba`,
+    /// and `Error::Overflow` if the partition covers all 2^64 sectors, a size a `u64` cannot hold.
     ///
     /// # Examples
     ///
@@ -875,7 +876,9 @@ impl GPTPartitionEntry {
             return Err(Error::InvalidPartitionBoundaries);
         }
 
-        Ok(self.ending_lba - self.starting_lba + 1)
+        (self.ending_lba - self.starting_lba)
+            .checked_add(1)
+            .ok_or(Error::Overflow)
     }
 
     /// Get the range of sectors covered by a partition.
@@ -1208,7 +1211,9 @@ impl GPT {
                 .iter()
                 .try_fold(self.header.first_usable_lba, |first_available, x| {
                     if x.starting_lba >= first_available {
-                        Ok(x.ending_lba + 1)
+                        x.ending_lba
+                            .checked_add(1)
+                            .ok_or(Error::InvalidPartitionBoundaries)
                     } else {
                         Err(Error::InvalidPartitionBoundaries)
                     }
@@ -3483,6 +3488,38 @@ mod test {
                 assert_eq!(entry, &entries[0], "sector size {ss}, {count} entries");
             }
         }
+    }
+
+    #[test]
+    fn size_of_a_partition_covering_every_lba_overflows() {
+        let entry = GPTPartitionEntry {
+            partition_type_guid: [0xff; 16],
+            unique_partition_guid: [0xff; 16],
+            starting_lba: 0,
+            ending_lba: u64::MAX,
+            attribute_bits: 0,
+            partition_name: "".into(),
+        };
+
+        match entry.size() {
+            Err(Error::Overflow) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+    }
+
+    #[test]
+    fn write_into_rejects_a_partition_ending_at_the_last_u64() {
+        let mut data = fs::read(DISK1).unwrap();
+        let mut gpt = GPT::read_from(&mut io::Cursor::new(&data), 512).unwrap();
+        assert!(gpt[1].is_used());
+        gpt[1].ending_lba = u64::MAX;
+
+        let before = data.clone();
+        match gpt.write_into(&mut io::Cursor::new(&mut data)) {
+            Err(Error::InvalidPartitionBoundaries) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(data, before, "the disk was written to");
     }
 
     #[test]
