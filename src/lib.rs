@@ -1425,20 +1425,38 @@ impl GPT {
     /// ```
     pub fn find_free_sectors(&self) -> Vec<(u64, u64)> {
         assert!(self.align > 0, "align must be greater than 0");
-        // The bounds come from a disk that may be corrupt: sorting the positions keeps each
-        // half-open `[start, end)` pair ordered, and the additions and alignment on them saturate
-        // or are checked.
-        let mut positions = vec![self.header.first_usable_lba];
-        for partition in self.partitions.iter().filter(|x| x.is_used()) {
-            positions.push(partition.starting_lba);
-            positions.push(partition.ending_lba.saturating_add(1));
-        }
-        positions.push(self.header.last_usable_lba.saturating_add(1));
-        positions.sort_unstable();
+        // The bounds come from a disk that may be corrupt, so entries can reach outside the usable
+        // range, overlap or end before they start: they are clamped to the half-open usable range
+        // and merged, and the additions on them saturate or are checked.
+        let first = self.header.first_usable_lba;
+        let end = self.header.last_usable_lba.saturating_add(1);
+        let mut used: Vec<(u64, u64)> = self
+            .partitions
+            .iter()
+            .filter(|x| x.is_used())
+            .map(|x| {
+                (
+                    x.starting_lba.clamp(first, end.max(first)),
+                    x.ending_lba.saturating_add(1).clamp(first, end.max(first)),
+                )
+            })
+            .filter(|(start, stop)| start < stop)
+            .collect();
+        used.sort_unstable();
 
-        positions
-            .chunks(2)
-            .map(|x| (x[0], x[1] - x[0]))
+        let mut free = Vec::new();
+        let mut cursor = first;
+        for (start, stop) in used {
+            if start > cursor {
+                free.push((cursor, start - cursor));
+            }
+            cursor = cursor.max(stop);
+        }
+        if end > cursor {
+            free.push((cursor, end - cursor));
+        }
+
+        free.into_iter()
             .filter_map(|(i, l)| {
                 let start = i.checked_next_multiple_of(self.align)?;
                 Some((start, l.saturating_sub(start - i)))
@@ -2944,6 +2962,30 @@ mod test {
             partition_name: "".into(),
         };
         assert_eq!(gpt.find_free_sectors(), vec![(0, 10)]);
+
+        gpt.header.first_usable_lba = 34;
+        gpt.header.last_usable_lba = 100;
+        gpt[1].starting_lba = 50;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 16)]);
+        assert_eq!(gpt.find_first_place(1000), None);
+
+        gpt[1].starting_lba = 10;
+        gpt[1].ending_lba = 20;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 67)]);
+
+        gpt[1].starting_lba = 40;
+        gpt[1].ending_lba = 60;
+        gpt[2] = gpt[1];
+        gpt[2].starting_lba = 50;
+        gpt[2].ending_lba = 70;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 6), (71, 30)]);
+
+        gpt[2].starting_lba = 80;
+        gpt[2].ending_lba = 75;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 6), (61, 40)]);
+
+        gpt.header.first_usable_lba = 101;
+        assert_eq!(gpt.find_free_sectors(), vec![]);
     }
 
     #[test]
