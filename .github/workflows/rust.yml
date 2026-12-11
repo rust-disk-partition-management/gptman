@@ -89,3 +89,35 @@ jobs:
               if gpart list $md | grep CORRUPT; then exit 1; fi
               mdconfig -d -u $md
             done
+
+  linux-device:
+    # udev opens the partitions of a disk after every change, and the kernel refuses to re-read
+    # the partition table while one is open, so this runs on a real loop device with udev
+    # running. The tests run as root through the runner, and one at a time since they share the
+    # device.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test on loop devices
+        run: |
+          set -ex
+          # A failing test ends the step before the detach below, so the trap detaches the device
+          # still attached, which would otherwise stay on a runner that is reused.
+          dev=
+          trap 'if [ -n "$dev" ]; then sudo losetup -d "$dev"; fi' EXIT
+          for ss in 512 4096; do
+            rm -f disk.img
+            truncate -s 64M disk.img
+            # Without -P the loop device has no partitions and BLKRRPART fails with EINVAL.
+            dev=$(sudo losetup -f --show -P -b "$ss" disk.img)
+            # sudo -E drops these on the runner, so env sets them for the test binary itself.
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env GPTMAN_TEST_DEVICE=$dev GPTMAN_TEST_SECTOR_SIZE=$ss" \
+              cargo test --test linux_device -- --ignored --test-threads=1
+            sudo sfdisk --dump "$dev"
+            sudo losetup -d "$dev"
+            dev=
+          done

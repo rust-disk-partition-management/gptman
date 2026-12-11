@@ -20,7 +20,7 @@ name = "gptman"
 default = [ "nix" ]
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["ioctl"], optional = true }
+nix = { version = "0.32", default-features = false, features = ["fs", "ioctl"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

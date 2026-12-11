@@ -14,6 +14,7 @@ Breaking changes:
 - `PartitionName` no longer holds a `String`; it keeps the 36 UTF-16LE code units of the name alone (#150)
 - Sector sizes that are not a power of two of at least 512 bytes are now rejected with `Error::InvalidSectorSize` by every function that takes one, and by the `GPT` methods that use its `sector_size` field. A zero sector size used to panic, and a sector smaller than the 92-byte header silently wrote a truncated one (#137)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` are now methods on `&self` and no longer take a `sector_size` parameter: they take the sector size and the disk size from the GPT instead of the length of the writer. They also require `Read + Write + Seek` instead of `Write + Seek`, because they read the first sector before writing it back: a file must be opened for reading as well as writing, and a file opened with `File::create` now fails with `Error::Io` (#152)
+- `BlockError::RereadTable` and `BlockError::GetSectorSize` of the `linux` module now hold an `io::Error` instead of a `nix::Error`, so that `nix` is no longer part of the public API, and `BlockError` no longer implements `From<nix::Error>`. `nix` is bumped from 0.31 to 0.32 (#159)
 
 Changed:
 
@@ -38,6 +39,7 @@ Added:
 
 Fixed:
 
+- `linux::reread_partition_table` often failed with `EBUSY` while udev probed the partitions of the disk: it now takes an exclusive `flock` on the device, which waits for udev as sfdisk does but gives up after 10 seconds with a `WouldBlock` error, and retries for about a second while the kernel answers `EBUSY`. An exclusive lock the caller already holds on the same file is kept, and a shared one is refused with an `InvalidInput` error since it cannot keep udev away. The error message of `BlockError::RereadTable` now gives the cause (#159)
 - `GPTHeader::generate_partition_entry_array_crc32` panicked on a header describing partition entries of a size other than 128, and on a `number_of_partition_entries` whose product with the entry size overflows a `u32`. Both now return an error (#149)
 - `GPTHeader::read_partitions` allocated and seeked according to `number_of_partition_entries` read straight from the disk, so a crafted header could request a multi-gigabyte allocation (#149)
 - `PartitionName::from` kept a name longer than 36 UTF-16 code units whole while writing only the first 36 to disk, so `as_str` could report a name the disk never holds. The name is now truncated to the 36 code units that are written (#150)
