@@ -1041,6 +1041,10 @@ impl GPT {
     /// is returned: a damaged GPT over an I/O error, an I/O error over [`Error::InvalidSignature`],
     /// and the primary copy's error over the backup's when the two are of the same kind.
     ///
+    /// A header that gives an LBA other than the one it was read at as its own is rejected with
+    /// [`Error::InvalidHeaderLocation`]. For the primary header, the backup is then read, so this
+    /// is also an error that can be returned when neither copy can be read.
+    ///
     /// # Examples
     ///
     /// Basic usage:
@@ -1097,8 +1101,8 @@ impl GPT {
     /// The backup is looked for in the last sector of the disk and, when no valid backup is found
     /// there, at the `backup_lba` given by a valid primary header. A backup found at that LBA
     /// rather than in the last sector is valid but misplaced: the disk has grown since the GPT was
-    /// written, and its `header.primary_lba` is not the last LBA. [`GPT::write_into`] writes the copies where
-    /// the header says they are, so moving the backup to the end of the disk takes
+    /// written, and its `header.primary_lba` is not the last LBA. [`GPT::write_into`] writes the
+    /// copies where the header says they are, so moving the backup to the end of the disk takes
     /// [`GPTHeader::update_from`] before [`GPT::write_into`].
     ///
     /// The two copies are not compared: two valid copies that describe different partitions or
@@ -1221,6 +1225,11 @@ impl GPT {
     ///
     /// A blank disk with sectors of 4096 bytes that refuses partial reads therefore returns an I/O
     /// error and not [`Error::InvalidSignature`], since nothing tells it from a real I/O error.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`GPT::read_from`], including [`Error::InvalidHeaderLocation`], for the
+    /// attempt whose error is returned as described above.
     ///
     /// # Examples
     ///
