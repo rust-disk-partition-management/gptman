@@ -1133,12 +1133,12 @@ impl GPT {
         check_sector_size(sector_size)?;
 
         let primary = GPT::read_primary(reader, sector_size);
+        // LBAs 0 and 1 hold the protective MBR and the primary header, never a backup.
         let (last_lba, backup) = match GPT::last_lba(reader, sector_size) {
-            Ok(Some(lba)) => (Some(lba), GPT::read_copy_at(reader, sector_size, lba)),
-            Ok(None) => (None, Err(Error::InvalidSignature)),
+            Ok(Some(lba)) if lba > 1 => (Some(lba), GPT::read_copy_at(reader, sector_size, lba)),
+            Ok(_) => (None, Err(Error::InvalidSignature)),
             Err(err) => (None, Err(err)),
         };
-        // LBAs 0 and 1 hold the protective MBR and the primary header, never a backup.
         let backup = match (&primary, last_lba, backup) {
             (Ok(primary), Some(last_lba), Err(err))
                 if primary.header.backup_lba > 1 && primary.header.backup_lba != last_lba =>
@@ -2330,6 +2330,17 @@ mod test {
         // a device shorter than a sector has no backup copy
         let probe = GPT::probe(&mut io::Cursor::new(vec![0; 100]), 512).unwrap();
         assert!(matches!(probe.primary, Err(Error::Io(_))));
+        assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
+
+        // the last sector of a two-sector device holds the primary header, not a backup
+        let mut data = fs::read(DISK1).unwrap()[..1024].to_vec();
+        let mut header = GPTHeader::from_bytes(data[512..604].try_into().unwrap()).unwrap();
+        header.number_of_partition_entries = 0;
+        header.update_partition_entry_array_crc32(&[]).unwrap();
+        header.update_crc32_checksum();
+        data[512..604].copy_from_slice(&header.to_bytes());
+        let probe = GPT::probe(&mut io::Cursor::new(data), 512).unwrap();
+        assert!(probe.primary.unwrap().is_primary());
         assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
 
         assert!(matches!(
