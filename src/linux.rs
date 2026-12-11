@@ -2,7 +2,6 @@ use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, Flockable};
 use std::fs;
 use std::io;
-use std::mem;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::thread;
@@ -84,82 +83,76 @@ fn check_block_device(file: &fs::File) -> Result<(), BlockError> {
     }
 }
 
-/// Makes an ioctl call to make the OS reread the partition table of a block device
+/// Asks the kernel to re-read the partition table of a block device
 ///
-/// The kernel refuses to reread the partition table while a partition of the disk is open, and
-/// systemd-udevd opens the partitions to probe them after every change of the disk. Like sfdisk,
-/// this function waits for udev by taking an exclusive `flock` on the device, which udev holds
-/// shared while it works on the disk (see
-/// [systemd's block device locking](https://systemd.io/BLOCK_DEVICE_LOCKING/)). It then retries
-/// for about a second while the kernel answers `EBUSY`, so a partition that stays open, for
-/// example a mounted one, still fails with [`BlockError::RereadTable`].
+/// Call it after writing a new partition table to the disk, so that the partition devices
+/// (`/dev/sda1`, ...) match it. The kernel cannot do this while a partition of the disk is in use.
+/// udev opens the partitions for a moment after every change of the disk, so this function waits
+/// until udev is done, the way sfdisk does (see
+/// [systemd's block device locking](https://systemd.io/BLOCK_DEVICE_LOCKING/)).
 ///
-/// The lock is waited for at most 10 seconds, after which the function fails with
-/// [`BlockError::RereadTable`] holding an [`io::ErrorKind::WouldBlock`] error. udev only holds it
-/// for the few milliseconds of a probe, so this only happens when something else keeps the disk
-/// locked, such as the caller itself through another [`fs::File`] of the same device. A caller
-/// that wants to keep udev away during the whole write can instead lock `file` itself, or a
-/// clone of it, with `LOCK_EX` before writing: the lock is then already there, and it is still
-/// held when this function returns. Likewise, a `LOCK_SH` the caller holds on `file` is upgraded
-/// for the reread and is shared again on return. Only a lock this function took itself is
-/// released.
+/// To keep udev away during the whole write, lock `file` with an exclusive `flock` before writing:
+/// this function then uses that lock, and leaves it held when it returns.
+///
+/// # Errors
+///
+/// Returns [`BlockError::RereadTable`] when:
+///
+/// - a partition of the disk stays in use, for example because it is mounted: the error is
+///   [`io::ErrorKind::ResourceBusy`];
+/// - something else keeps the disk locked for more than 10 seconds, such as the caller through
+///   another [`fs::File`] of the same device: the error is [`io::ErrorKind::WouldBlock`];
+/// - `file` holds a shared `flock`, which cannot keep udev away: the error is
+///   [`io::ErrorKind::InvalidInput`], and the lock is left as it is.
 pub fn reread_partition_table(file: &mut fs::File) -> Result<(), BlockError> {
     check_block_device(file)?;
 
-    match held_lock(file) {
+    match held_lock(file)? {
         HeldLock::Exclusive => reread(file),
         HeldLock::Unlocked => {
             let _lock = lock_exclusive(file)?;
             reread(file)
         }
-        HeldLock::Shared => {
-            // NOTE: Linux drops the shared lock before it tries to upgrade it, so it is taken
-            //       again even when the upgrade failed.
-            let result = lock_exclusive(file)
-                .map(mem::forget)
-                .and_then(|()| reread(file));
-            let restored = match Flock::lock(Disk(file), FlockArg::LockSharedNonblock) {
-                Ok(lock) => {
-                    mem::forget(lock);
-                    Ok(())
-                }
-                Err((_, errno)) => Err(BlockError::RereadTable(errno.into())),
-            };
-            result.and(restored)
-        }
+        HeldLock::Shared => Err(BlockError::RereadTable(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the device holds a shared lock, an exclusive one is needed",
+        ))),
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum HeldLock {
     Unlocked,
     Shared,
     Exclusive,
 }
 
-/// Without procfs, the lock is assumed not held.
-fn held_lock(file: &fs::File) -> HeldLock {
+fn held_lock(file: &fs::File) -> Result<HeldLock, BlockError> {
     // NOTE: unlike /proc/locks, fdinfo only lists the locks of the open file description of the
     //       fd, which is what a flock belongs to, in lines like
     //       "lock:\t1: FLOCK  ADVISORY  WRITE 1234 00:05:678 0 EOF".
-    let Ok(info) = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())) else {
-        return HeldLock::Unlocked;
+    let info = match fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd())) {
+        Ok(info) => info,
+        // NOTE: without procfs, as in a bare chroot, there is no way to know, and the caller
+        //       most likely holds no lock.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HeldLock::Unlocked),
+        // NOTE: guessing here could release an exclusive lock the caller holds.
+        Err(err) => return Err(BlockError::RereadTable(err)),
     };
     for line in info.lines() {
         let mut words = line.split_whitespace();
         if words.next() == Some("lock:") && words.nth(1) == Some("FLOCK") {
             match words.nth(1) {
-                Some("WRITE") => return HeldLock::Exclusive,
-                Some("READ") => return HeldLock::Shared,
+                Some("WRITE") => return Ok(HeldLock::Exclusive),
+                Some("READ") => return Ok(HeldLock::Shared),
                 _ => {}
             }
         }
     }
-    HeldLock::Unlocked
+    Ok(HeldLock::Unlocked)
 }
 
-/// Borrows the fd of a file for [`Flock`], whose guard can then be forgotten to keep the lock
-/// without leaking a cloned fd.
+/// Borrows the fd of a file for [`Flock`], so that locking it does not leak a cloned fd.
 struct Disk<'a>(&'a fs::File);
 
 impl AsRawFd for Disk<'_> {
@@ -179,7 +172,6 @@ fn lock_exclusive(file: &fs::File) -> Result<Flock<Disk<'_>>, BlockError> {
             Err((_, Errno::EWOULDBLOCK)) if Instant::now() < deadline => {
                 thread::sleep(LOCK_POLL_DELAY);
             }
-            Err((_, Errno::EINTR)) => {}
             Err((_, errno)) => return Err(BlockError::RereadTable(errno.into())),
         }
     }
@@ -204,12 +196,9 @@ fn reread(file: &fs::File) -> Result<(), BlockError> {
     }
 }
 
-/// Makes an ioctl call to obtain the sector size of a block device
+/// Returns the logical sector size of a block device, as the kernel reports it
 ///
-/// Under normal conditions, `get_sector_size` retrieves the logical sector size using the `BLKSSZGET` ioctl command.
-/// If the system returns an error, the function handles it appropriately. However, in the rare event that the system
-/// reports success (0) but writes a negative value, the function will default to 512 bytes to ensure stability.
-/// This is a safeguard against unexpected system behavior.
+/// If the kernel reports a negative size, which it should never do, 512 is returned instead.
 pub fn get_sector_size(file: &mut fs::File) -> Result<u64, BlockError> {
     check_block_device(file)?;
     let mut sector_size = 512;
@@ -234,14 +223,14 @@ mod test {
     fn held_lock_follows_the_open_file_description() {
         let file = tempfile::tempfile().unwrap();
         let other = tempfile::NamedTempFile::new().unwrap();
-        assert_eq!(held_lock(&file), HeldLock::Unlocked);
+        assert_eq!(held_lock(&file).unwrap(), HeldLock::Unlocked);
 
         let lock = Flock::lock(file.try_clone().unwrap(), FlockArg::LockShared).unwrap();
-        assert_eq!(held_lock(&file), HeldLock::Shared);
+        assert_eq!(held_lock(&file).unwrap(), HeldLock::Shared);
         lock.relock(FlockArg::LockExclusive).unwrap();
-        assert_eq!(held_lock(&file), HeldLock::Exclusive);
-        assert_eq!(held_lock(other.as_file()), HeldLock::Unlocked);
+        assert_eq!(held_lock(&file).unwrap(), HeldLock::Exclusive);
+        assert_eq!(held_lock(other.as_file()).unwrap(), HeldLock::Unlocked);
         drop(lock);
-        assert_eq!(held_lock(&file), HeldLock::Unlocked);
+        assert_eq!(held_lock(&file).unwrap(), HeldLock::Unlocked);
     }
 }

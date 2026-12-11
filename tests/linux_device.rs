@@ -205,11 +205,13 @@ fn reread_under_a_shared_lock_the_caller_holds() {
     let (path, ss) = device();
     let mut f = open(&path);
     let lock = Flock::lock(f.try_clone().unwrap(), FlockArg::LockShared).unwrap();
-    let gpt = write_layout(&mut f, ss, &[(3, 5)]);
-    reread_partition_table(&mut f).unwrap();
+    write_layout(&mut f, ss, &[(3, 5)]);
+    match reread_partition_table(&mut f) {
+        Err(BlockError::RereadTable(err)) if err.kind() == io::ErrorKind::InvalidInput => {}
+        other => panic!("the reread should have refused the shared lock, got {other:?}"),
+    }
     assert_eq!(other_can_lock(&path), (true, false));
     drop(lock);
-    assert_kernel_sees(&path, &gpt);
 }
 
 #[test]
