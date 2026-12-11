@@ -31,6 +31,24 @@ Pure Rust library to read and modify GUID partition tables.
 - Copy/clone all partitions from one disk and insert it to another
 - Write protective MBR
 
+## Platforms
+
+gptman reads from any `Read + Seek` and writes to any `Write + Seek`, so it works on every
+platform the standard library supports. The protective MBR also reads the first sector before
+writing it back, so it needs a `Read + Write + Seek`. CI tests it on Linux, macOS and Windows,
+and on FreeBSD, whose disk devices refuse any read or write that is not whole sectors on a sector
+boundary: the `GPT` methods that read and write a disk only ever read and write whole sectors.
+
+The `nix` feature adds helpers for disk devices on two of them:
+
+- `gptman::linux`: get the sector size of a disk (`BLKSSZGET`) and make the kernel re-read its
+  partition table (`BLKRRPART`).
+- `gptman::freebsd`: get the sector size of a disk (`DIOCGSECTORSIZE`). FreeBSD needs no
+  re-read: GEOM reads the partition table again when the last writer closes the disk, so drop
+  the `File` once the table is written.
+
+On other platforms the caller gives the sector size.
+
 ## Installation
 
 Cargo.toml:
@@ -42,9 +60,9 @@ gptman = "3"
 
 ## Feature Flags
 
-| Feature | Default | Description                                                                                                                                                                                                                                              |
-| ------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nix`   | enabled | Linux-only. Uses ioctl to auto-detect sector size from a block device and to ask the kernel to re-read the partition table after writing. Disable if you are cross-compiling for Linux from a non-Linux host or if you do not need block device support. |
+| Feature | Default | Description                                                                                                                                                                                                                                                     |
+| ------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nix`   | enabled | Linux and FreeBSD only. Uses ioctl to auto-detect sector size from a disk device and, on Linux, to ask the kernel to re-read the partition table after writing. Disable if you are cross-compiling from another host or if you do not need disk device support. |
 
 To disable default features:
 

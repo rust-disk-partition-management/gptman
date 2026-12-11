@@ -77,16 +77,17 @@ jobs:
             freebsd-version
             rustc --version
             cargo test --workspace
+            cargo clippy --all-targets -- -D warnings
             for ss in 512 4096; do
               md=$(mdconfig -a -t swap -s 64m -S $ss)
               gpart create -s gpt $md
               gpart add -t freebsd-ufs -s 16m $md
-              GPTMAN_TEST_DEVICE=/dev/$md GPTMAN_TEST_SECTOR_SIZE=$ss \
-                cargo test --test freebsd_device -- --ignored
+              GPTMAN_TEST_DEVICE=/dev/$md cargo test --test freebsd_device -- --ignored
               # GEOM tastes the device again once the test closes it, so gpart reads what
-              # gptman wrote last.
-              gpart show $md
+              # gptman wrote last, including the partition the test added at 32 MiB.
+              gpart show -p $md
               if gpart list $md | grep CORRUPT; then exit 1; fi
+              gpart show -p $md | grep -E "^ *$((32 * 1048576 / ss)) +$((8 * 1048576 / ss)) +${md}p2 "
               mdconfig -d -u $md
             done
 
