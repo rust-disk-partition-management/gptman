@@ -172,6 +172,12 @@ fn lock_exclusive(file: &fs::File) -> Result<Flock<Disk<'_>>, BlockError> {
             Err((_, Errno::EWOULDBLOCK)) if Instant::now() < deadline => {
                 thread::sleep(LOCK_POLL_DELAY);
             }
+            Err((_, Errno::EWOULDBLOCK)) => {
+                return Err(BlockError::RereadTable(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "another process kept the device locked for 10 seconds",
+                )))
+            }
             Err((_, errno)) => return Err(BlockError::RereadTable(errno.into())),
         }
     }
