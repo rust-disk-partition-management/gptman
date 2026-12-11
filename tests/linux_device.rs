@@ -5,6 +5,7 @@
 
 use gptman::linux::{get_sector_size, reread_partition_table, BlockError};
 use gptman::{GPTPartitionEntry, GPT};
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -193,6 +194,52 @@ fn reread_under_a_lock_the_caller_holds() {
     let start = Instant::now();
     reread_partition_table(&mut f).unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(other_can_lock(&path), (false, false));
     drop(lock);
     assert_kernel_sees(&path, &gpt);
+}
+
+#[test]
+#[ignore = "needs a Linux loop device and root, see .github/workflows/rust.yml"]
+fn reread_under_a_shared_lock_the_caller_holds() {
+    let (path, ss) = device();
+    let mut f = open(&path);
+    let lock = Flock::lock(f.try_clone().unwrap(), FlockArg::LockShared).unwrap();
+    let gpt = write_layout(&mut f, ss, &[(3, 5)]);
+    reread_partition_table(&mut f).unwrap();
+    assert_eq!(other_can_lock(&path), (true, false));
+    drop(lock);
+    assert_kernel_sees(&path, &gpt);
+}
+
+#[test]
+#[ignore = "needs a Linux loop device and root, see .github/workflows/rust.yml"]
+fn reread_releases_the_lock_it_took() {
+    let (path, ss) = device();
+    let mut f = open(&path);
+    let gpt = write_layout(&mut f, ss, &[(4, 2)]);
+    reread_partition_table(&mut f).unwrap();
+    assert_kernel_sees(&path, &gpt);
+    // udev may still be probing the new partition with a shared lock.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while other_can_lock(&path) != (true, true) {
+        assert!(
+            Instant::now() < deadline,
+            "the disk stayed locked after the reread"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Returns whether another file of the device can take a shared lock and an exclusive one.
+fn other_can_lock(path: &str) -> (bool, bool) {
+    let can = |arg| match Flock::lock(File::open(path).unwrap(), arg) {
+        Ok(_) => true,
+        Err((_, Errno::EWOULDBLOCK)) => false,
+        Err((_, errno)) => panic!("flock failed: {errno}"),
+    };
+    (
+        can(FlockArg::LockSharedNonblock),
+        can(FlockArg::LockExclusiveNonblock),
+    )
 }
