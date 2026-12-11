@@ -77,6 +77,7 @@ jobs:
             freebsd-version
             rustc --version
             cargo test --workspace
+            cargo clippy --all-targets -- -D warnings
             for ss in 512 4096; do
               md=$(mdconfig -a -t swap -s 64m -S $ss)
               gpart create -s gpt $md

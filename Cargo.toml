@@ -13,6 +13,9 @@ include = ["src/**/*.rs", "tests/fixtures/*.img", "README.md", "CHANGELOG.md", "
 keywords = ["gpt", "partition", "table", "filesystem", "disk"]
 categories = ["filesystem"]
 
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-freebsd"]
+
 [lib]
 name = "gptman"
 

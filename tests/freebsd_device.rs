@@ -75,7 +75,10 @@ fn read_and_write_a_gpt_on_a_device() {
     // compared partition by partition: the in-memory alignment keeps the value of one partition.
     let read = GPT::read_from(&mut f, ss).unwrap();
     assert_eq!(read.header, gpt.header);
-    assert!(read.iter().eq(gpt.iter()));
+    assert_eq!(
+        read.iter().collect::<Vec<_>>(),
+        gpt.iter().collect::<Vec<_>>()
+    );
 
     gpt.write_protective_mbr_into(&mut f).unwrap();
     f.sync_data().unwrap();

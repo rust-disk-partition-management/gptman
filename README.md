@@ -39,7 +39,7 @@ writing it back, so it needs a `Read + Write + Seek`. CI tests it on Linux, macO
 and on FreeBSD, whose disk devices refuse any read or write that is not whole sectors on a sector
 boundary: the `GPT` methods that read and write a disk only ever read and write whole sectors.
 
-The `nix` feature adds helpers for block devices on two of them:
+The `nix` feature adds helpers for disk devices on two of them:
 
 - `gptman::linux`: get the sector size of a disk (`BLKSSZGET`) and make the kernel re-read its
   partition table (`BLKRRPART`).
@@ -60,9 +60,9 @@ gptman = "3"
 
 ## Feature Flags
 
-| Feature | Default | Description                                                                                                                                                                                                                                              |
-| ------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `nix`   | enabled | Linux and FreeBSD only. Uses ioctl to auto-detect sector size from a block device and, on Linux, to ask the kernel to re-read the partition table after writing. Disable if you are cross-compiling from another host or if you do not need block device support. |
+| Feature | Default | Description                                                                                                                                                                                                                                                     |
+| ------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `nix`   | enabled | Linux and FreeBSD only. Uses ioctl to auto-detect sector size from a disk device and, on Linux, to ask the kernel to re-read the partition table after writing. Disable if you are cross-compiling from another host or if you do not need disk device support. |
 
 To disable default features:
 
