@@ -13,7 +13,7 @@ mod ioctl {
     ioctl_read!(diocgsectorsize, b'd', 128, ::std::os::raw::c_uint);
 }
 
-/// Makes an ioctl call to obtain the sector size of a disk device
+/// Returns the logical sector size of a disk device, as the kernel reports it
 ///
 /// Uses the `DIOCGSECTORSIZE` ioctl. A file that is not a disk device fails with the error of
 /// the ioctl, usually `ENOTTY`.
