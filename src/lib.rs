@@ -347,7 +347,7 @@ impl GPTHeader {
         // NOTE: the array is read and hashed a sector at a time rather than in one read, so the
         //       peak memory is the returned entries plus one sector instead of twice the array.
         //       That matters on the small heaps of the `no_std` targets this crate is moving
-        //       toward, and a sector is also the unit a block device reads.
+        //       toward, and a sector is also the unit a disk device reads.
         const ENTRY_SIZE: usize = 128;
 
         let total = self.number_of_partition_entries as usize;
@@ -1244,7 +1244,7 @@ impl GPT {
     /// <code>flush</code> does nothing. If the system crashes or loses power while writing to a
     /// bare <code>File</code>, both copies can be partially written and the disk is left with no
     /// valid partition table. Use <a href="#method.write_into_file"><code>write_into_file</code>
-    /// </a> to write to a file or to a block device.</div>
+    /// </a> to write to a file or to a disk device.</div>
     ///
     /// # Errors
     ///
@@ -1279,7 +1279,7 @@ impl GPT {
         self.write_into_with_barrier(writer, |writer| writer.flush())
     }
 
-    /// Write the GPT to a file or to a block device. This function does the same as
+    /// Write the GPT to a file or to a disk device. This function does the same as
     /// [`Self::write_into`] but calls [`std::fs::File::sync_data`] after each copy of the GPT has
     /// been written, so the first copy is on the disk before the second one is touched.
     ///
