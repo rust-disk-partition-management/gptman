@@ -1420,20 +1420,24 @@ impl GPT {
     /// ```
     pub fn find_free_sectors(&self) -> Vec<(u64, u64)> {
         assert!(self.align > 0, "align must be greater than 0");
-        let mut positions = vec![self.header.first_usable_lba - 1];
+        // The bounds come from a header and entries read from disk, which may be corrupt, so
+        // none of this arithmetic may overflow: a `first_usable_lba` of 0 has no sector before it.
+        let mut positions = vec![self.header.first_usable_lba];
         for partition in self.partitions.iter().filter(|x| x.is_used()) {
             positions.push(partition.starting_lba);
-            positions.push(partition.ending_lba);
+            positions.push(partition.ending_lba.saturating_add(1));
         }
-        positions.push(self.header.last_usable_lba + 1);
+        positions.push(self.header.last_usable_lba.saturating_add(1));
         positions.sort_unstable();
 
         positions
             .chunks(2)
-            .map(|x| (x[0] + 1, x[1] - x[0] - 1))
+            .map(|x| (x[0], x[1] - x[0]))
             .filter(|(_, l)| *l > 0)
-            .map(|(i, l)| (i, l, ((i - 1) / self.align + 1) * self.align - i))
-            .map(|(i, l, s)| (i + s, l.saturating_sub(s)))
+            .filter_map(|(i, l)| {
+                let start = i.checked_next_multiple_of(self.align)?;
+                Some((start, l.saturating_sub(start - i)))
+            })
             .filter(|(_, l)| *l > 0)
             .collect()
     }
@@ -2903,6 +2907,26 @@ mod test {
         assert_eq!(gpt.get_maximum_partition_size().ok(), Some(20));
         gpt.align = 6;
         assert_eq!(gpt.get_maximum_partition_size().ok(), Some(30));
+    }
+
+    #[test]
+    fn find_free_sectors_on_corrupt_bounds() {
+        let mut gpt = GPT::find_from(&mut fs::File::open(DISK1).unwrap()).unwrap();
+        for i in 1..=gpt.header.number_of_partition_entries {
+            assert!(gpt.remove(i).is_ok());
+        }
+        gpt.align = 4;
+
+        gpt.header.first_usable_lba = 0;
+        gpt.header.last_usable_lba = 9;
+        assert_eq!(gpt.find_free_sectors(), vec![(0, 10)]);
+
+        gpt.header.first_usable_lba = 1;
+        assert_eq!(gpt.find_free_sectors(), vec![(4, 6)]);
+
+        gpt.header.first_usable_lba = u64::MAX - 1;
+        gpt.header.last_usable_lba = u64::MAX;
+        assert_eq!(gpt.find_free_sectors(), vec![]);
     }
 
     #[test]
