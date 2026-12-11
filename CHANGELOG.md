@@ -51,8 +51,9 @@ Fixed:
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` write the first sector in a single whole-sector write instead of seven small writes from byte 446, so they work on devices that refuse partial sector writes. The boot code is still kept (#152)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` panicked on a writer shorter than one sector, such as a new empty file; they now work on one, before or after the GPT is written (#151, #152)
 - Test that `GPT::write_into` on a new empty file writes a GPT that reads back whole, with a valid backup copy (#151, #152)
-- `GPT::find_free_sectors`, and the `find_*_place` and `get_maximum_partition_size` methods that use it, panicked in debug builds and wrapped in release builds on a header whose `first_usable_lba` is 0 or whose bounds reach the end of the `u64` range, as a corrupt disk can give. They now return the free space those bounds describe (#161)
-- `GPT::write_into`, `GPT::write_into_file` and `GPT::write_into_with_barrier` panicked in debug builds on a partition whose `ending_lba` is `u64::MAX`, and in release builds wrapped and accepted it, so a corrupt table could be written. They now return `Error::InvalidPartitionBoundaries`. `GPTPartitionEntry::size` panicked or returned 0 on a partition covering every LBA from 0 to `u64::MAX`, whose size a `u64` cannot hold; it now returns `Error::Overflow` (#161)
+- `GPT::find_free_sectors`, and the `find_*_place` and `get_maximum_partition_size` methods that use it, panicked in debug builds and wrapped in release builds on a header whose `first_usable_lba` is 0 or whose bounds reach the end of the `u64` range, as a corrupt disk can give. They no longer overflow (#161)
+- `GPT::write_into`, `GPT::write_into_file` and `GPT::write_into_with_barrier` panicked in debug builds on a partition whose `ending_lba` is `u64::MAX`, and in release builds wrapped and accepted it, so a corrupt table could be written. They now return `Error::InvalidPartitionBoundaries` (#161)
+- `GPTPartitionEntry::size` panicked or returned 0 on a partition covering every LBA from 0 to `u64::MAX`, whose size a `u64` cannot hold; it now returns `Error::Overflow` (#161)
 
 ## v3.1.1 (2026-04-28)
 

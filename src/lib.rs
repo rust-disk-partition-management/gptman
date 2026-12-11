@@ -1425,8 +1425,9 @@ impl GPT {
     /// ```
     pub fn find_free_sectors(&self) -> Vec<(u64, u64)> {
         assert!(self.align > 0, "align must be greater than 0");
-        // The bounds come from a header and entries read from disk, which may be corrupt, so
-        // none of this arithmetic may overflow: a `first_usable_lba` of 0 has no sector before it.
+        // The bounds come from a disk that may be corrupt: sorting the positions keeps each
+        // half-open `[start, end)` pair ordered, and the additions and alignment on them saturate
+        // or are checked.
         let mut positions = vec![self.header.first_usable_lba];
         for partition in self.partitions.iter().filter(|x| x.is_used()) {
             positions.push(partition.starting_lba);
@@ -1438,7 +1439,6 @@ impl GPT {
         positions
             .chunks(2)
             .map(|x| (x[0], x[1] - x[0]))
-            .filter(|(_, l)| *l > 0)
             .filter_map(|(i, l)| {
                 let start = i.checked_next_multiple_of(self.align)?;
                 Some((start, l.saturating_sub(start - i)))
@@ -2932,6 +2932,18 @@ mod test {
         gpt.header.first_usable_lba = u64::MAX - 1;
         gpt.header.last_usable_lba = u64::MAX;
         assert_eq!(gpt.find_free_sectors(), vec![]);
+
+        gpt.align = 1;
+        gpt.header.first_usable_lba = 0;
+        gpt[1] = GPTPartitionEntry {
+            partition_type_guid: [1; 16],
+            unique_partition_guid: [1; 16],
+            starting_lba: 10,
+            ending_lba: u64::MAX,
+            attribute_bits: 0,
+            partition_name: "".into(),
+        };
+        assert_eq!(gpt.find_free_sectors(), vec![(0, 10)]);
     }
 
     #[test]
