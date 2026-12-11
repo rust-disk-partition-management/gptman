@@ -24,6 +24,7 @@ Changed:
 - `PartitionName` is 72 bytes, the size of the name field of a partition entry, and `GPTPartitionEntry` is 128 bytes, the size the specification gives it, against 96 and 152 before: a 128-entry table takes 16 KiB instead of 19 KiB (#150)
 - Remove the `homepage` field of `Cargo.toml`, which held the same URL as `repository`, where cargo warns about it since 1.101 (#150)
 - Write whole sectors only: the partition entry array is written in a single write and the reserved bytes that follow the GPT header in its sector are now zeroed, as required by UEFI (#137)
+- `GPT::read_from` and `GPT::find_from` check that each header was read at the LBA it gives as its own, as UEFI requires: a primary header that fails the check is rejected with `Error::InvalidHeaderLocation` and the backup is read instead (#158)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` set the disk signature, the 2 bytes after it and the rest of a sector larger than 512 bytes to zero, as UEFI requires, instead of leaving them as they were (#152)
 
 Added:
@@ -32,7 +33,7 @@ Added:
 - `Error::InvalidPartitionEntrySize`, `Error::InvalidPartitionEntryArraySize` and `Error::InvalidPartitionEntryCount` (#149)
 - `Error::InvalidSectorSize` (#137)
 - Add `GPT::probe`, which reads both copies of the GPT and returns the outcome of each one in a `GPTProbe`, so a repair tool can tell which copy is damaged and rewrite it from the other one (#158)
-- `Error::InvalidHeaderLocation`, returned by `GPT::read_from`, `GPT::find_from` and `GPT::probe` for a header that was not read at the LBA it gives as its own, as UEFI requires them to check (#158)
+- `Error::InvalidHeaderLocation`, returned for a header that was not read at the LBA it gives as its own (#158)
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)

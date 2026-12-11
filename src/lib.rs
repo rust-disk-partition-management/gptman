@@ -1095,9 +1095,9 @@ impl GPT {
     /// other one with [`GPT::write_into`].
     ///
     /// The backup is looked for in the last sector of the disk and, when no valid backup is found
-    /// there, at the `backup_lba` given by a valid primary header. A backup found there but not in
-    /// the last sector, whose `header.primary_lba` is not the last LBA, is valid but misplaced:
-    /// the disk has grown since the GPT was written. [`GPT::write_into`] writes the copies where
+    /// there, at the `backup_lba` given by a valid primary header. A backup found at that LBA
+    /// rather than in the last sector is valid but misplaced: the disk has grown since the GPT was
+    /// written, and its `header.primary_lba` is not the last LBA. [`GPT::write_into`] writes the copies where
     /// the header says they are, so moving the backup to the end of the disk takes
     /// [`GPTHeader::update_from`] before [`GPT::write_into`].
     ///
