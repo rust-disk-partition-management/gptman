@@ -52,6 +52,12 @@ pub enum Error {
     /// smaller than the 16 KiB UEFI requires when [`GPT::resize_partition_entry_array`] is asked
     /// for it.
     ///
+    /// Above 16 MiB, it is also returned by [`GPTHeader::from_bytes`], [`GPTHeader::read_from`],
+    /// [`GPTHeader::read_partitions`], [`GPTHeader::generate_partition_entry_array_crc32`],
+    /// [`GPTHeader::update_partition_entry_array_crc32`], [`GPTHeader::write_into`],
+    /// [`GPT::read_from`], [`GPT::find_from`], [`GPT::resize_partition_entry_array`],
+    /// [`GPT::write_into`], [`GPT::write_into_file`] and [`GPT::write_into_with_barrier`].
+    ///
     /// The argument is the size (in bytes) of the array.
     InvalidPartitionEntryArraySize(u64),
     /// An error that occurs when the number of partition entries given does not match the number

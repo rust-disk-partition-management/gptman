@@ -41,7 +41,6 @@ Added:
 - `Error::InvalidHeaderLocation`, returned for a header that was not read at the LBA it gives as its own (#158)
 - `Error::DiskTooSmall` and `Error::InvalidPartitionEntryArrayLayout` (#153)
 - Add `GPT::resize_partition_entry_array` to change the number of partition entries of a GPT, from 128 (the 16 KiB UEFI requires) up to 131 072 (16 MiB). It lays the GPT out again for the new array size, keeps every partition number, and changes nothing when a used entry would be dropped, the disk is too small or a partition would overlap the new arrays (#157)
-- `Error::InvalidPartitionEntryArraySize` reports a partition entry array below 16 KiB for `GPT::resize_partition_entry_array`, and one above 16 MiB there as well as in the header and write functions (#157)
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)
