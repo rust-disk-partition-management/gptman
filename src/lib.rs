@@ -848,7 +848,8 @@ impl GPTPartitionEntry {
     ///
     /// # Errors
     ///
-    /// This function will return an error if the `ending_lba` is lesser than the `starting_lba`.
+    /// This function will return an error if the `ending_lba` is lesser than the `starting_lba`,
+    /// and `Error::Overflow` if the partition covers all 2^64 sectors, a size a `u64` cannot hold.
     ///
     /// # Examples
     ///
@@ -879,7 +880,9 @@ impl GPTPartitionEntry {
             return Err(Error::InvalidPartitionBoundaries);
         }
 
-        Ok(self.ending_lba - self.starting_lba + 1)
+        (self.ending_lba - self.starting_lba)
+            .checked_add(1)
+            .ok_or(Error::Overflow)
     }
 
     /// Get the range of sectors covered by a partition.
@@ -1212,7 +1215,9 @@ impl GPT {
                 .iter()
                 .try_fold(self.header.first_usable_lba, |first_available, x| {
                     if x.starting_lba >= first_available {
-                        Ok(x.ending_lba + 1)
+                        x.ending_lba
+                            .checked_add(1)
+                            .ok_or(Error::InvalidPartitionBoundaries)
                     } else {
                         Err(Error::InvalidPartitionBoundaries)
                     }
@@ -1424,20 +1429,42 @@ impl GPT {
     /// ```
     pub fn find_free_sectors(&self) -> Vec<(u64, u64)> {
         assert!(self.align > 0, "align must be greater than 0");
-        let mut positions = vec![self.header.first_usable_lba - 1];
-        for partition in self.partitions.iter().filter(|x| x.is_used()) {
-            positions.push(partition.starting_lba);
-            positions.push(partition.ending_lba);
-        }
-        positions.push(self.header.last_usable_lba + 1);
-        positions.sort_unstable();
+        // The bounds come from a disk that may be corrupt, so entries can reach outside the usable
+        // range, overlap or end before they start: they are clamped to the half-open usable range
+        // and merged, and the additions on them saturate or are checked.
+        let first = self.header.first_usable_lba;
+        let end = self.header.last_usable_lba.saturating_add(1);
+        let mut used: Vec<(u64, u64)> = self
+            .partitions
+            .iter()
+            .filter(|x| x.is_used())
+            .map(|x| {
+                (
+                    x.starting_lba.clamp(first, end.max(first)),
+                    x.ending_lba.saturating_add(1).clamp(first, end.max(first)),
+                )
+            })
+            .filter(|(start, stop)| start < stop)
+            .collect();
+        used.sort_unstable();
 
-        positions
-            .chunks(2)
-            .map(|x| (x[0] + 1, x[1] - x[0] - 1))
-            .filter(|(_, l)| *l > 0)
-            .map(|(i, l)| (i, l, ((i - 1) / self.align + 1) * self.align - i))
-            .map(|(i, l, s)| (i + s, l.saturating_sub(s)))
+        let mut free = Vec::new();
+        let mut cursor = first;
+        for (start, stop) in used {
+            if start > cursor {
+                free.push((cursor, start - cursor));
+            }
+            cursor = cursor.max(stop);
+        }
+        if end > cursor {
+            free.push((cursor, end - cursor));
+        }
+
+        free.into_iter()
+            .filter_map(|(i, l)| {
+                let start = i.checked_next_multiple_of(self.align)?;
+                Some((start, l.saturating_sub(start - i)))
+            })
             .filter(|(_, l)| *l > 0)
             .collect()
     }
@@ -2910,6 +2937,62 @@ mod test {
     }
 
     #[test]
+    fn find_free_sectors_on_corrupt_bounds() {
+        let mut gpt = GPT::find_from(&mut fs::File::open(DISK1).unwrap()).unwrap();
+        for i in 1..=gpt.header.number_of_partition_entries {
+            assert!(gpt.remove(i).is_ok());
+        }
+        gpt.align = 4;
+
+        gpt.header.first_usable_lba = 0;
+        gpt.header.last_usable_lba = 9;
+        assert_eq!(gpt.find_free_sectors(), vec![(0, 10)]);
+
+        gpt.header.first_usable_lba = 1;
+        assert_eq!(gpt.find_free_sectors(), vec![(4, 6)]);
+
+        gpt.header.first_usable_lba = u64::MAX - 1;
+        gpt.header.last_usable_lba = u64::MAX;
+        assert_eq!(gpt.find_free_sectors(), vec![]);
+
+        gpt.align = 1;
+        gpt.header.first_usable_lba = 0;
+        gpt[1] = GPTPartitionEntry {
+            partition_type_guid: [1; 16],
+            unique_partition_guid: [1; 16],
+            starting_lba: 10,
+            ending_lba: u64::MAX,
+            attribute_bits: 0,
+            partition_name: "".into(),
+        };
+        assert_eq!(gpt.find_free_sectors(), vec![(0, 10)]);
+
+        gpt.header.first_usable_lba = 34;
+        gpt.header.last_usable_lba = 100;
+        gpt[1].starting_lba = 50;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 16)]);
+        assert_eq!(gpt.find_first_place(1000), None);
+
+        gpt[1].starting_lba = 10;
+        gpt[1].ending_lba = 20;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 67)]);
+
+        gpt[1].starting_lba = 40;
+        gpt[1].ending_lba = 60;
+        gpt[2] = gpt[1];
+        gpt[2].starting_lba = 50;
+        gpt[2].ending_lba = 70;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 6), (71, 30)]);
+
+        gpt[2].starting_lba = 80;
+        gpt[2].ending_lba = 75;
+        assert_eq!(gpt.find_free_sectors(), vec![(34, 6), (61, 40)]);
+
+        gpt.header.first_usable_lba = 101;
+        assert_eq!(gpt.find_free_sectors(), vec![]);
+    }
+
+    #[test]
     fn create_new_gpt() {
         fn test(path: &str, ss: u64) {
             let mut f = fs::File::open(path).unwrap();
@@ -3463,6 +3546,38 @@ mod test {
                 assert_eq!(entry, &entries[0], "sector size {ss}, {count} entries");
             }
         }
+    }
+
+    #[test]
+    fn size_of_a_partition_covering_every_lba_overflows() {
+        let entry = GPTPartitionEntry {
+            partition_type_guid: [0xff; 16],
+            unique_partition_guid: [0xff; 16],
+            starting_lba: 0,
+            ending_lba: u64::MAX,
+            attribute_bits: 0,
+            partition_name: "".into(),
+        };
+
+        match entry.size() {
+            Err(Error::Overflow) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+    }
+
+    #[test]
+    fn write_into_rejects_a_partition_ending_at_the_last_u64() {
+        let mut data = fs::read(DISK1).unwrap();
+        let mut gpt = GPT::read_from(&mut io::Cursor::new(&data), 512).unwrap();
+        assert!(gpt[1].is_used());
+        gpt[1].ending_lba = u64::MAX;
+
+        let before = data.clone();
+        match gpt.write_into(&mut io::Cursor::new(&mut data)) {
+            Err(Error::InvalidPartitionBoundaries) => {}
+            x => panic!("unexpected result: {x:?}"),
+        }
+        assert_eq!(data, before, "the disk was written to");
     }
 
     #[test]
