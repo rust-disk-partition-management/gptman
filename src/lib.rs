@@ -79,8 +79,8 @@ pub enum Error {
     InvalidPartitionBoundaries,
     /// An error that occurs when the user provide an invalid partition number.
     ///
-    /// The partition number must be between 1 and `number_of_partition_entries` (usually 128)
-    /// included.
+    /// The partition number must be between 1 and the number of partition entries in the GPT
+    /// (usually 128) included.
     InvalidPartitionNumber(u32),
     /// An error that occurs when the user attempts to access information for an unused partition.
     UnusedPartition,

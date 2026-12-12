@@ -15,6 +15,8 @@ Breaking changes:
 - Sector sizes that are not a power of two of at least 512 bytes are now rejected with `Error::InvalidSectorSize` by every function that takes one, and by the `GPT` methods that use its `sector_size` field. A zero sector size used to panic, and a sector smaller than the 92-byte header silently wrote a truncated one (#137)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` are now methods on `&self` and no longer take a `sector_size` parameter: they take the sector size and the disk size from the GPT instead of the length of the writer. They also require `Read + Write + Seek` instead of `Write + Seek`, because they read the first sector before writing it back: a file must be opened for reading as well as writing, and a file opened with `File::create` now fails with `Error::Io` (#152)
 - `BlockError::RereadTable` and `BlockError::GetSectorSize` of the `linux` module now hold an `io::Error` instead of a `nix::Error`, so that `nix` is no longer part of the public API, and `BlockError` no longer implements `From<nix::Error>`. `nix` is bumped from 0.31 to 0.32 (#159)
+- `GPTHeader::write_into`, `GPT::write_into`, `GPT::write_into_file` and `GPT::write_into_with_barrier` return `Error::InvalidPartitionEntryArrayLayout` before writing anything when the partition entry array of a copy would overlap the protective MBR, a header or the usable sectors or end past the last header, or when the usable sectors are empty or hold a header. Growing `number_of_partition_entries` by hand used to make the array overwrite the backup header and the first usable sector (#157)
+- `GPTHeader::update_from` keeps the partition entry array of a primary copy where it is, even when it does not start at LBA 2, and never moves the first usable LBA down, so the sectors `sgdisk -j` leaves for a bootloader are neither overwritten nor made free for partitions. It used to take such a copy for a backup one and move its array to the end of the disk (#157)
 
 Changed:
 
@@ -27,10 +29,7 @@ Changed:
 - Write whole sectors only: the partition entry array is written in a single write and the reserved bytes that follow the GPT header in its sector are now zeroed, as required by UEFI (#137)
 - `GPT::read_from` and `GPT::find_from` check that each header was read at the LBA it gives as its own, as UEFI requires: a primary header that fails the check is rejected with `Error::InvalidHeaderLocation` and the backup is read instead (#158)
 - `GPT::write_protective_mbr_into` and `GPT::write_bootable_protective_mbr_into` set the disk signature, the 2 bytes after it and the rest of a sector larger than 512 bytes to zero, as UEFI requires, instead of leaving them as they were (#152)
-- `GPTHeader::update_from` and the `new_from` functions return `Error::DiskTooSmall` on a disk too small to hold the sectors before the first usable LBA, the backup copy of the GPT and one usable sector, and leave the header unchanged, instead of panicking on an empty or tiny disk or giving a first usable LBA past the last one. `update_from` no longer panics on a header with no partition entries (#153)
-- `GPTHeader::write_into`, `GPT::write_into`, `GPT::write_into_file` and `GPT::write_into_with_barrier` return `Error::InvalidPartitionEntryArrayLayout` before writing anything when the partition entry array of a copy would overlap the protective MBR, a header or the usable sectors or end past the last header, or when the usable sectors are empty. Growing `number_of_partition_entries` by hand used to make the array overwrite the backup header and the first usable sector (#153)
-- `GPTHeader::update_from` keeps the partition entry array of a primary copy where it is, even when it does not start at LBA 2, and never moves the first usable LBA down, so the sectors `sgdisk -j` leaves for a bootloader are neither overwritten nor made free for partitions. It used to take such a copy for a backup one and move its array to the end of the disk (#157)
-- The layout check of the write functions also rejects a header that sits inside the usable sectors (#157)
+- `GPTHeader::update_from` and the `new_from` functions return `Error::DiskTooSmall` on a disk too small to hold the sectors before the first usable LBA, the backup copy of the GPT and one usable sector, and leave the header unchanged, instead of panicking on an empty or tiny disk or giving a first usable LBA past the last one. `update_from` no longer panics on a header with no partition entries (#157)
 
 Added:
 
@@ -39,7 +38,7 @@ Added:
 - `Error::InvalidSectorSize` (#137)
 - Add `GPT::probe`, which reads both copies of the GPT and returns the outcome of each one in a `GPTProbe`, so a repair tool can tell which copy is damaged and rewrite it from the other one (#158)
 - `Error::InvalidHeaderLocation`, returned for a header that was not read at the LBA it gives as its own (#158)
-- `Error::DiskTooSmall` and `Error::InvalidPartitionEntryArrayLayout` (#153)
+- `Error::DiskTooSmall` and `Error::InvalidPartitionEntryArrayLayout` (#157)
 - `PartitionName` and `GPTPartitionEntry` are `Copy`, and `Debug` for `PartitionName` prints the name rather than its 36 code units (#150)
 - Add `GPT::write_into_file` to write to a `std::fs::File` and call `sync_data()` after each copy (#137)
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)
