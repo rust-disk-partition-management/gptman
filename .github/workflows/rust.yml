@@ -59,6 +59,26 @@ jobs:
 
       - run: cargo test --workspace ${{ matrix.rust-args }}
 
+  lint:
+    # Pinned so that a new clippy release cannot turn a green pull request red. Bump it in a pull
+    # request of its own, together with the flake.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update -c rustfmt -c clippy
+          rustup default 1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo fmt --all -- --check
+
+      - run: cargo clippy --all --tests --all-features -- -D warnings
+
   freebsd:
     if: false
     # FreeBSD refuses to read or write anything that is not whole sectors on a sector boundary of

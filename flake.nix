@@ -12,7 +12,7 @@
         pkgs = import nixpkgs {
           inherit system overlays;
         };
-        toolchain = pkgs.rust-bin.stable.latest.default;
+        toolchain = pkgs.rust-bin.stable."1.99.1".default;
       in
       {
         devShells.default = with pkgs; mkShell {
