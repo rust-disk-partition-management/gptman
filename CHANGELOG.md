@@ -45,6 +45,7 @@ Added:
 - Add `GPT::write_into_with_barrier` to write to any writer with a custom durability barrier (#137)
 - Test reading and writing a GPT on FreeBSD memory disks with 512- and 4096-byte sectors in CI (#156)
 - Add the `freebsd` module, with `freebsd::get_sector_size` to get the sector size of a FreeBSD disk device; the `nix` feature now builds on FreeBSD too (#160)
+- Document that `GPTHeader::read_from` and `GPTPartitionEntry::read_from` read part of a sector, so they fail with `Error::Io` on a FreeBSD disk device, and test on FreeBSD memory disks that the device refuses partial reads, a partition entry array whose last sector is partly filled, a GPT created on a blank disk, `GPT::probe`, and a build without default features (#164)
 - Document the supported platforms in the README (#160)
 
 Fixed:

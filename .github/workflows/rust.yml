@@ -78,16 +78,27 @@ jobs:
             rustc --version
             cargo test --workspace
             cargo clippy --all-targets -- -D warnings
+            cargo build --no-default-features
             for ss in 512 4096; do
               md=$(mdconfig -a -t swap -s 64m -S $ss)
+              blank=$(mdconfig -a -t swap -s 64m -S $ss)
               gpart create -s gpt $md
-              gpart add -t freebsd-ufs -s 16m $md
-              GPTMAN_TEST_DEVICE=/dev/$md cargo test --test freebsd_device -- --ignored
-              # GEOM tastes the device again once the test closes it, so gpart reads what
+              # At 4096, partition 1 would otherwise start right after the 128 entries, where the
+              # test grows the array to 130.
+              gpart add -t freebsd-ufs -a 1m -s 16m $md
+              GPTMAN_TEST_DEVICE=/dev/$md GPTMAN_TEST_BLANK_DEVICE=/dev/$blank \
+                cargo test --test freebsd_device -- --ignored
+              # GEOM tastes the devices again once the tests close them, so gpart reads what
               # gptman wrote last, including the partition the test added at 32 MiB.
               gpart show -p $md
               if gpart list $md | grep CORRUPT; then exit 1; fi
+              gpart list $md | grep -E "^ *entries: 130$"
               gpart show -p $md | grep -E "^ *$((32 * 1048576 / ss)) +$((8 * 1048576 / ss)) +${md}p2 "
+              # gpart show fails on a disk where GEOM found no table.
+              gpart show -p $blank
+              if gpart list $blank | grep CORRUPT; then exit 1; fi
+              gpart show -p $blank | grep -E "^ *$((1048576 / ss)) +$((8 * 1048576 / ss)) +${blank}p1 "
+              mdconfig -d -u $blank
               mdconfig -d -u $md
             done
 

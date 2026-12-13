@@ -265,6 +265,11 @@ impl GPTHeader {
     ///
     /// The field `last_usable_lba` is not updated to reflect the actual size of the disk. You must
     /// do this yourself by calling `update_from`.
+    ///
+    /// Only the 92 bytes of the header are read, which is part of a sector: a disk device that
+    /// refuses partial reads, like those of FreeBSD, returns [`Error::Io`]. Read the whole sector
+    /// and decode its first 92 bytes with [`GPTHeader::from_bytes`] instead, or read the whole GPT
+    /// with [`GPT::read_from`].
     pub fn read_from<R>(reader: &mut R) -> Result<GPTHeader>
     where
         R: Read + Seek + ?Sized,
@@ -923,6 +928,11 @@ impl GPTPartitionEntry {
     /// Read a partition entry from the reader at the current position.
     ///
     /// The entry is decoded like [`GPTPartitionEntry::from_bytes`] does.
+    ///
+    /// Only the 128 bytes of the entry are read, which is part of a sector: a disk device that
+    /// refuses partial reads, like those of FreeBSD, returns [`Error::Io`]. Read whole sectors and
+    /// decode each entry with [`GPTPartitionEntry::from_bytes`] instead, or read the whole array
+    /// with [`GPTHeader::read_partitions`].
     pub fn read_from<R>(reader: &mut R) -> Result<GPTPartitionEntry>
     where
         R: Read + ?Sized,

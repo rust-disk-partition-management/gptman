@@ -45,7 +45,7 @@ The `nix` feature adds helpers for disk devices on two of them:
   partition table (`BLKRRPART`).
 - `gptman::freebsd`: get the sector size of a disk (`DIOCGSECTORSIZE`). FreeBSD needs no
   re-read: GEOM reads the partition table again when the last writer closes the disk, so drop
-  the `File` once the table is written.
+  the `File` once the table is written. FreeBSD refuses to open a disk for writing while one of its partitions is in use (mounted, for example) unless `sysctl kern.geom.debugflags=16` is set, as for `dd` or `gpart`; opening the disk then fails with an I/O error, before gptman runs.
 
 On other platforms the caller gives the sector size.
 
