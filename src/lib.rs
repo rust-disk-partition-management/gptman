@@ -2238,6 +2238,7 @@ mod test {
 
     use super::*;
     use std::fs;
+    use std::mem::size_of;
 
     const DISK1: &str = "tests/fixtures/disk1.img";
     const DISK2: &str = "tests/fixtures/disk2.img";
