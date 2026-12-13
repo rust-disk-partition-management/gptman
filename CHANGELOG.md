@@ -20,9 +20,10 @@ Breaking changes:
 
 Changed:
 
+- Lower the MSRV to 1.69 (#166)
 - `GPTHeader::read_partitions` seeks once and reads the partition entry array a sector at a time, instead of seeking and reading once per entry as it did in v3.1.1. Peak heap is 19 984 bytes for `GPT::read_from` on a 128-entry table, against 19 624 in v3.1.1 (#149)
 - `GPTHeader::read_from` rejects a partition entry size other than 128 and an array larger than 16 MiB (#149)
-- Remove the `thiserror` dependency; `Error` and `BlockError` implement `core::fmt::Display` and `core::error::Error` by hand, with the same messages and sources (#149)
+- Remove the `thiserror` dependency; `Error` and `BlockError` implement `core::fmt::Display` and `std::error::Error` by hand, with the same messages and sources (#149)
 - Remove the `crc` dependency; the CRC-32 the specification requires is computed by a private module. Other than the optional `nix` feature, `gptman` has no dependencies left (#149)
 - `PartitionName` is 72 bytes, the size of the name field of a partition entry, and `GPTPartitionEntry` is 128 bytes, the size the specification gives it, against 96 and 152 before: a 128-entry table takes 16 KiB instead of 19 KiB (#150)
 - Remove the `homepage` field of `Cargo.toml`, which held the same URL as `repository`, where cargo warns about it since 1.101 (#150)
