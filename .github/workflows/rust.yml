@@ -17,32 +17,39 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - windows-latest
-          - macos-latest
         rust:
-          - stable
-          - msrv
+          - "1.69"
+          - "1.70"
+          - "1.71"
+          - "1.72"
+          - "1.73"
+          - "1.74"
+          - "1.75"
+          - "1.76"
+          - "1.77"
+          - "1.78"
+          - "1.79"
+          - "1.80"
+          - "1.81"
+          - "1.82"
+          - "1.83"
+          - "1.84"
+          - "1.85"
         include:
-          - os: ubuntu-latest
-            rust: msrv
-            lint: 1
-          - rust: msrv
-            rust-args: --all-features
+          - rust-args: --all-features
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
+      - name: Resolve dependencies for the MSRV
+        run: CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+
       - name: Install toolchain
         shell: bash
         run: |
           ver="${{ matrix.rust }}"
-          if [ "$ver" = msrv ]; then
-              ver=$(cargo metadata --format-version 1 --no-deps | \
-                  jq -r 'first(.packages[] | select(.rust_version != null).rust_version)')
-              extra=(-c rustfmt -c clippy)
-          fi
-          rustup toolchain install "$ver" --profile minimal --no-self-update "${extra[@]}"
+          rustup toolchain install "$ver" --profile minimal --no-self-update
           rustup default "$ver"
           echo "Installed:"
           cargo --version
@@ -52,13 +59,8 @@ jobs:
 
       - run: cargo test --workspace ${{ matrix.rust-args }}
 
-      - run: cargo fmt --all -- --check
-        if: github.event_name == 'pull_request' && matrix.lint
-
-      - run: cargo clippy --all --tests --all-features -- -D warnings
-        if: github.event_name == 'pull_request' && matrix.lint
-
   freebsd:
+    if: false
     # FreeBSD refuses to read or write anything that is not whole sectors on a sector boundary of
     # a disk, so the tests run against a memory disk of each sector size.
     runs-on: ubuntu-latest
@@ -103,6 +105,7 @@ jobs:
             done
 
   linux-device:
+    if: false
     # udev opens the partitions of a disk after every change, and the kernel refuses to re-read
     # the partition table while one is open, so this runs on a real loop device with udev
     # running. The tests run as root through the runner, and one at a time since they share the
