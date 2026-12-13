@@ -56,7 +56,7 @@ fn read_and_write_a_gpt_on_a_device() {
     header.update_from(&mut f, ss).unwrap();
     assert_eq!(header.backup_lba, gpt.header.backup_lba);
     // gpart rounds the end of the usable area down to 4 KiB, gptman does not
-    let array_sectors = (128 * 128_u64).div_ceil(ss);
+    let array_sectors = (128 * 128_u64 + ss - 1) / ss;
     assert_eq!(
         header.last_usable_lba,
         header.backup_lba - array_sectors - 1

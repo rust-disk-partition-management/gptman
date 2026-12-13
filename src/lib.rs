@@ -167,8 +167,8 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(err) => Some(err),
             _ => None,
@@ -492,9 +492,10 @@ impl GPTHeader {
             return Err(Error::InvalidPartitionEntryArrayLayout);
         }
 
-        let array_sectors = (u64::from(self.number_of_partition_entries)
-            * u64::from(self.size_of_partition_entry))
-        .div_ceil(sector_size);
+        let array_sectors = div_ceil(
+            u64::from(self.number_of_partition_entries) * u64::from(self.size_of_partition_entry),
+            sector_size,
+        );
         let start = self.partition_entry_lba;
         let end = start
             .checked_add(array_sectors)
@@ -532,7 +533,9 @@ impl GPTHeader {
         for partition in &partitions[..self.number_of_partition_entries as usize] {
             entries.extend_from_slice(&partition.to_bytes());
         }
-        entries.resize(entries.len().next_multiple_of(sector_size_bytes), 0);
+        let padded =
+            (entries.len() + sector_size_bytes - 1) / sector_size_bytes * sector_size_bytes;
+        entries.resize(padded, 0);
 
         let mut header = self.to_bytes().to_vec();
         header.resize(sector_size_bytes, 0);
@@ -631,9 +634,10 @@ impl GPTHeader {
         S: Seek + ?Sized,
     {
         check_sector_size(sector_size)?;
-        let array_sectors = (u64::from(self.number_of_partition_entries)
-            * u64::from(self.size_of_partition_entry))
-        .div_ceil(sector_size);
+        let array_sectors = div_ceil(
+            u64::from(self.number_of_partition_entries) * u64::from(self.size_of_partition_entry),
+            sector_size,
+        );
         let len = seeker.seek(SeekFrom::End(0))? / sector_size;
 
         let layout = self.layout(len, array_sectors)?;
@@ -711,6 +715,18 @@ impl GPTHeader {
 // Checks that a sector size is one gptman supports, a power of two of at least 512 bytes, and
 // returns it as a `usize`. Every logical block size in use is one, and it guarantees that a sector
 // holds the 92 bytes of a header and a whole number of 128-byte partition entries.
+// `u64::div_ceil` and `u64::checked_next_multiple_of` need Rust 1.73, above the MSRV.
+fn div_ceil(a: u64, b: u64) -> u64 {
+    a / b + u64::from(a % b != 0)
+}
+
+fn checked_next_multiple_of(a: u64, b: u64) -> Option<u64> {
+    match a.checked_rem(b)? {
+        0 => Some(a),
+        rem => a.checked_add(b - rem),
+    }
+}
+
 fn check_sector_size(sector_size: u64) -> Result<usize> {
     if sector_size < 512 || !sector_size.is_power_of_two() {
         return Err(Error::InvalidSectorSize(sector_size));
@@ -1461,7 +1477,7 @@ impl GPT {
             .header
             .last_usable_lba
             .checked_add(1)
-            .is_some_and(|end| first_available > end)
+            .map_or(false, |end| first_available > end)
         {
             return Err(Error::InvalidPartitionBoundaries);
         }
@@ -1717,7 +1733,7 @@ impl GPT {
 
         free.into_iter()
             .filter_map(|(i, l)| {
-                let start = i.checked_next_multiple_of(self.align)?;
+                let start = checked_next_multiple_of(i, self.align)?;
                 Some((start, l.saturating_sub(start - i)))
             })
             .filter(|(_, l)| *l > 0)
@@ -2000,7 +2016,7 @@ impl GPT {
             .max(self.header.backup_lba)
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        let layout = self.header.layout(len, size.div_ceil(self.sector_size))?;
+        let layout = self.header.layout(len, div_ceil(size, self.sector_size))?;
         let (_, first_usable_lba, last_usable_lba) = layout;
 
         if self.partitions.iter().any(|x| {
@@ -3143,7 +3159,7 @@ mod test {
 
         let data = cur.into_inner();
         let len: usize = 130 * 128;
-        let padded = len.next_multiple_of(ss as usize);
+        let padded = (len + ss as usize - 1) / ss as usize * ss as usize;
         assert!(
             padded > len,
             "the array has to have a padded tail to test it"
@@ -4451,7 +4467,7 @@ mod test {
             // NOTE: `new_from` describes 128 entries by default, so the disk has to be large
             //       enough for those before the count is changed to the one under test: the
             //       protective MBR, two headers, two arrays and one usable sector.
-            let sectors = 4 + 2 * 16384usize.div_ceil(ss as usize);
+            let sectors = 4 + 2 * (16384usize + ss as usize - 1) / ss as usize;
             let mut header = GPTHeader::new_from(
                 &mut io::Cursor::new(vec![0; ss as usize * sectors]),
                 ss,
@@ -4465,7 +4481,7 @@ mod test {
 
             // Lay the entries out the way a disk holds them: the header in sector 1, the array
             // from sector 2, everything padded to whole sectors.
-            let array_sectors = (count as usize * 128).div_ceil(ss as usize);
+            let array_sectors = (count as usize * 128 + ss as usize - 1) / ss as usize;
             let mut disk = vec![0u8; ss as usize * (2 + array_sectors)];
             disk[ss as usize..ss as usize + 92].copy_from_slice(&header.to_bytes());
             for (i, entry) in entries.iter().enumerate() {
