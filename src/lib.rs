@@ -522,7 +522,7 @@ impl GPTHeader {
         sector_size: u64,
         partitions: &[GPTPartitionEntry],
     ) -> Result<[(u64, Vec<u8>); 2]> {
-        // NOTE: a sector size of zero would divide by zero in `next_multiple_of` below, and one
+        // NOTE: a sector size of zero would divide by zero in the padding below, and one
         //       smaller than the header would truncate it, and the caller of a raw
         //       `GPTHeader::write_into` is free to pass either.
         let sector_size_bytes = check_sector_size(sector_size)?;
@@ -712,10 +712,8 @@ impl GPTHeader {
     }
 }
 
-// Checks that a sector size is one gptman supports, a power of two of at least 512 bytes, and
-// returns it as a `usize`. Every logical block size in use is one, and it guarantees that a sector
-// holds the 92 bytes of a header and a whole number of 128-byte partition entries.
-// `u64::div_ceil` and `u64::checked_next_multiple_of` need Rust 1.73, above the MSRV.
+// `u64::div_ceil` and `u64::checked_next_multiple_of` need Rust 1.73, above the MSRV, so these
+// helpers stand in for them. They keep the same results, including `None` on overflow.
 fn div_ceil(a: u64, b: u64) -> u64 {
     a / b + u64::from(a % b != 0)
 }
@@ -727,6 +725,9 @@ fn checked_next_multiple_of(a: u64, b: u64) -> Option<u64> {
     }
 }
 
+// Checks that a sector size is one gptman supports, a power of two of at least 512 bytes, and
+// returns it as a `usize`. Every logical block size in use is one, and it guarantees that a sector
+// holds the 92 bytes of a header and a whole number of 128-byte partition entries.
 fn check_sector_size(sector_size: u64) -> Result<usize> {
     if sector_size < 512 || !sector_size.is_power_of_two() {
         return Err(Error::InvalidSectorSize(sector_size));
@@ -2462,7 +2463,7 @@ mod test {
     impl Read for Faulty {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.refuse_reads.contains(&self.cur.position()) {
-                return Err(io::Error::other("read refused"));
+                return Err(io::Error::new(io::ErrorKind::Other, "read refused"));
             }
             self.cur.read(buf)
         }
@@ -2471,7 +2472,10 @@ mod test {
     impl Seek for Faulty {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             if self.refuse_seek_end && matches!(pos, SeekFrom::End(_)) {
-                return Err(io::Error::other("seek from the end refused"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "seek from the end refused",
+                ));
             }
             self.cur.seek(pos)
         }
@@ -3204,7 +3208,9 @@ mod test {
             // the copy that has been read is not touched if the first barrier fails
             let mut rec = Recorder::new(fs::read(path).unwrap());
             let err = gpt
-                .write_into_with_barrier(&mut rec, |_| Err(io::Error::other("barrier")))
+                .write_into_with_barrier(&mut rec, |_| {
+                    Err(io::Error::new(io::ErrorKind::Other, "barrier"))
+                })
                 .unwrap_err();
             assert!(matches!(err, Error::Io(_)));
             assert_eq!(rec.ops.len(), 2);
@@ -4467,7 +4473,7 @@ mod test {
             // NOTE: `new_from` describes 128 entries by default, so the disk has to be large
             //       enough for those before the count is changed to the one under test: the
             //       protective MBR, two headers, two arrays and one usable sector.
-            let sectors = 4 + 2 * (16384usize + ss as usize - 1) / ss as usize;
+            let sectors = 4 + 2 * ((16384usize + ss as usize - 1) / ss as usize);
             let mut header = GPTHeader::new_from(
                 &mut io::Cursor::new(vec![0; ss as usize * sectors]),
                 ss,
