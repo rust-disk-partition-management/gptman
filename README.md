@@ -81,10 +81,10 @@ in read-only data, so a checksum needs no stack and no heap.
 
 This is deliberate. A partition table gets written when a system is installed or an image is
 built, often by a small program on a machine nobody will look at again, and each crate in the
-graph is something to audit and something that can change underneath you. With the dependency
-list empty, no third-party release can raise the MSRV of that build or bring in code gptman
-does not use. The on-disk format is the one the UEFI specification defines, so a table gptman
-writes stays readable by other tools.
+graph is something to audit and something that can change underneath you. Without the `nix`
+feature, the dependency list is empty, so no third-party release can raise the MSRV of that
+build or bring in code gptman does not use. The on-disk format is the one the UEFI
+specification defines, so a table gptman writes stays readable by other tools.
 
 ## Usage
 
