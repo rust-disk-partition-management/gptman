@@ -55,6 +55,45 @@ jobs:
 
       - run: cargo test --workspace ${{ matrix.rust-args }}
 
+  no_std:
+    # Without std, `Error` implements `core::error::Error`, which needs Rust 1.81 rather than the
+    # MSRV. thumbv7em-none-eabihf has no std at all, so a use of std that slips past the features
+    # fails to build there.
+    strategy:
+      fail-fast: false
+      matrix:
+        rust:
+          - stable
+          - "1.81"
+        features:
+          - ""
+          - alloc
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      # Cargo.lock is not committed, and a cargo older than 1.84 has no MSRV-aware resolver: it
+      # would pick versions of the dev-dependencies that need a newer compiler.
+      - name: Resolve dependencies for an old toolchain
+        if: matrix.rust != 'stable'
+        run: CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install "${{ matrix.rust }}" --profile minimal --no-self-update \
+              -t thumbv7em-none-eabihf
+          rustup default "${{ matrix.rust }}"
+          echo "Installed:"
+          cargo --version
+          rustc --version --verbose
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: cargo build --target thumbv7em-none-eabihf --no-default-features --features "${{ matrix.features }}"
+
+      - run: cargo test --no-default-features --features "${{ matrix.features }}"
+
   lint:
     # Pinned so that a new clippy release cannot turn a green pull request red. Bump it in a pull
     # request of its own, together with the flake.
@@ -74,6 +113,10 @@ jobs:
       - run: cargo fmt --all -- --check
 
       - run: cargo clippy --all --tests --all-features -- -D warnings
+
+      - run: cargo clippy --all --tests --no-default-features -- -D warnings
+
+      - run: cargo clippy --all --tests --no-default-features --features alloc -- -D warnings
 
       - run: cargo clippy --all --tests --target x86_64-unknown-freebsd -- -D warnings
 
