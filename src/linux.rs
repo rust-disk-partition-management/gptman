@@ -57,8 +57,8 @@ impl core::fmt::Display for BlockError {
     }
 }
 
-impl core::error::Error for BlockError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for BlockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             BlockError::Metadata(err)
             | BlockError::RereadTable(err)

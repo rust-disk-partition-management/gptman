@@ -2,8 +2,17 @@
 
 ## Code style
 
-`cargo fmt` and `cargo clippy -- -D warnings` must pass. Using `#[allow(...)]`
-locally to suppress a specific lint is fine.
+`cargo fmt` must pass, and so must the two clippy runs below. CI runs them on a
+pinned toolchain (see the `lint` job), so a newer clippy may report lints CI
+does not. The FreeBSD run needs `rustup target add x86_64-unknown-freebsd`
+first.
+
+```sh
+cargo clippy --all --tests --all-features -- -D warnings
+cargo clippy --all --tests --target x86_64-unknown-freebsd -- -D warnings
+```
+
+Using `#[allow(...)]` locally to suppress a specific lint is fine.
 
 ## Tests
 

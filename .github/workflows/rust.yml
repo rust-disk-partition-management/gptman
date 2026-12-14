@@ -23,15 +23,19 @@ jobs:
           - stable
           - msrv
         include:
-          - os: ubuntu-latest
-            rust: msrv
-            lint: 1
           - rust: msrv
             rust-args: --all-features
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+
+      # Cargo.lock is not committed, and a cargo older than 1.84 has no MSRV-aware resolver: it
+      # would pick dependency versions that need a newer compiler than the MSRV.
+      - name: Resolve dependencies for the MSRV
+        if: matrix.rust == 'msrv'
+        shell: bash
+        run: CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile
 
       - name: Install toolchain
         shell: bash
@@ -40,9 +44,8 @@ jobs:
           if [ "$ver" = msrv ]; then
               ver=$(cargo metadata --format-version 1 --no-deps | \
                   jq -r 'first(.packages[] | select(.rust_version != null).rust_version)')
-              extra=(-c rustfmt -c clippy)
           fi
-          rustup toolchain install "$ver" --profile minimal --no-self-update "${extra[@]}"
+          rustup toolchain install "$ver" --profile minimal --no-self-update
           rustup default "$ver"
           echo "Installed:"
           cargo --version
@@ -52,11 +55,27 @@ jobs:
 
       - run: cargo test --workspace ${{ matrix.rust-args }}
 
+  lint:
+    # Pinned so that a new clippy release cannot turn a green pull request red. Bump it in a pull
+    # request of its own, together with the flake.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --no-self-update -c rustfmt -c clippy -t x86_64-unknown-freebsd
+          rustup default 1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+
       - run: cargo fmt --all -- --check
-        if: github.event_name == 'pull_request' && matrix.lint
 
       - run: cargo clippy --all --tests --all-features -- -D warnings
-        if: github.event_name == 'pull_request' && matrix.lint
+
+      - run: cargo clippy --all --tests --target x86_64-unknown-freebsd -- -D warnings
 
   freebsd:
     # FreeBSD refuses to read or write anything that is not whole sectors on a sector boundary of
@@ -77,7 +96,6 @@ jobs:
             freebsd-version
             rustc --version
             cargo test --workspace
-            cargo clippy --all-targets -- -D warnings
             cargo build --no-default-features
             for ss in 512 4096; do
               md=$(mdconfig -a -t swap -s 64m -S $ss)

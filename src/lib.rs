@@ -167,8 +167,8 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io(err) => Some(err),
             _ => None,
@@ -2221,6 +2221,7 @@ mod test {
 
     use super::*;
     use std::fs;
+    use std::mem::size_of;
 
     const DISK1: &str = "tests/fixtures/disk1.img";
     const DISK2: &str = "tests/fixtures/disk2.img";
@@ -4451,7 +4452,7 @@ mod test {
             // NOTE: `new_from` describes 128 entries by default, so the disk has to be large
             //       enough for those before the count is changed to the one under test: the
             //       protective MBR, two headers, two arrays and one usable sector.
-            let sectors = 4 + 2 * 16384usize.div_ceil(ss as usize);
+            let sectors = 4 + 2 * 16384_u64.div_ceil(ss) as usize;
             let mut header = GPTHeader::new_from(
                 &mut io::Cursor::new(vec![0; ss as usize * sectors]),
                 ss,
@@ -4465,7 +4466,7 @@ mod test {
 
             // Lay the entries out the way a disk holds them: the header in sector 1, the array
             // from sector 2, everything padded to whole sectors.
-            let array_sectors = (count as usize * 128).div_ceil(ss as usize);
+            let array_sectors = (u64::from(count) * 128).div_ceil(ss) as usize;
             let mut disk = vec![0u8; ss as usize * (2 + array_sectors)];
             disk[ss as usize..ss as usize + 92].copy_from_slice(&header.to_bytes());
             for (i, entry) in entries.iter().enumerate() {

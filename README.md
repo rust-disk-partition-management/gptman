@@ -1,6 +1,6 @@
 ![Rust](https://github.com/rust-disk-partition-management/gptman/actions/workflows/rust.yml/badge.svg)
 [![Latest Version](https://img.shields.io/crates/v/gptman.svg)](https://crates.io/crates/gptman)
-![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)
+![Rust 1.75+](https://img.shields.io/badge/rust-1.75%2B-orange.svg)
 ![License](https://img.shields.io/crates/l/gptman)
 [![Docs.rs](https://docs.rs/gptman/badge.svg)](https://docs.rs/gptman)
 [![Changelog](https://img.shields.io/badge/changelog-CHANGELOG.md-blue)](CHANGELOG.md)
@@ -81,10 +81,10 @@ in read-only data, so a checksum needs no stack and no heap.
 
 This is deliberate. A partition table gets written when a system is installed or an image is
 built, often by a small program on a machine nobody will look at again, and each crate in the
-graph is something to audit and something that can change underneath you. With the dependency
-list empty, no third-party release can raise the MSRV of that build or bring in code gptman
-does not use. The on-disk format is the one the UEFI specification defines, so a table gptman
-writes stays readable by other tools.
+graph is something to audit and something that can change underneath you. Without the `nix`
+feature, the dependency list is empty, so no third-party release can raise the MSRV of that
+build or bring in code gptman does not use. The on-disk format is the one the UEFI
+specification defines, so a table gptman writes stays readable by other tools.
 
 ## Usage
 
