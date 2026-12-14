@@ -533,9 +533,11 @@ impl GPTHeader {
         for partition in &partitions[..self.number_of_partition_entries as usize] {
             entries.extend_from_slice(&partition.to_bytes());
         }
-        let padded =
-            (entries.len() + sector_size_bytes - 1) / sector_size_bytes * sector_size_bytes;
-        entries.resize(padded, 0);
+        // NOTE: the cast back to `usize` cannot truncate: padding adds less than one sector.
+        entries.resize(
+            div_ceil(entries.len() as u64, sector_size) as usize * sector_size_bytes,
+            0,
+        );
 
         let mut header = self.to_bytes().to_vec();
         header.resize(sector_size_bytes, 0);
@@ -3164,7 +3166,7 @@ mod test {
 
         let data = cur.into_inner();
         let len: usize = 130 * 128;
-        let padded = (len + ss as usize - 1) / ss as usize * ss as usize;
+        let padded = div_ceil(len as u64, ss) as usize * ss as usize;
         assert!(
             padded > len,
             "the array has to have a padded tail to test it"
@@ -4474,7 +4476,7 @@ mod test {
             // NOTE: `new_from` describes 128 entries by default, so the disk has to be large
             //       enough for those before the count is changed to the one under test: the
             //       protective MBR, two headers, two arrays and one usable sector.
-            let sectors = 4 + 2 * ((16384usize + ss as usize - 1) / ss as usize);
+            let sectors = 4 + 2 * div_ceil(16384, ss) as usize;
             let mut header = GPTHeader::new_from(
                 &mut io::Cursor::new(vec![0; ss as usize * sectors]),
                 ss,
@@ -4488,7 +4490,7 @@ mod test {
 
             // Lay the entries out the way a disk holds them: the header in sector 1, the array
             // from sector 2, everything padded to whole sectors.
-            let array_sectors = (count as usize * 128 + ss as usize - 1) / ss as usize;
+            let array_sectors = div_ceil(u64::from(count) * 128, ss) as usize;
             let mut disk = vec![0u8; ss as usize * (2 + array_sectors)];
             disk[ss as usize..ss as usize + 92].copy_from_slice(&header.to_bytes());
             for (i, entry) in entries.iter().enumerate() {
