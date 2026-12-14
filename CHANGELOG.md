@@ -4,6 +4,7 @@
 
 Breaking changes:
 
+- gptman is `#![no_std]`, with two new default features: `std` for the functions that read or write `std::io` types and `Error::Io`, and `alloc` for the `GPT` type. `nix` now enables `std`. With `default-features = false`, add `features = ["std"]` to keep the API of v3 (#165)
 - Remove `Error::ReadError`: when neither the primary nor the backup GPT can be read, `GPT::read_from` and `GPT::find_from` now return the one error that describes the disk: a damaged GPT over an I/O error, an I/O error over `Error::InvalidSignature`, and the primary copy's error over the backup's when the two are of the same kind (#155)
 - Remove the `wincode` dependency (#149)
 - `GPTHeader`, `GPTPartitionEntry` and `PartitionName` no longer implement wincode's `SchemaRead`/`SchemaWrite`. Use the new `from_bytes`/`to_bytes` methods to encode them in memory (#149)
@@ -21,6 +22,9 @@ Breaking changes:
 Changed:
 
 - Lower the MSRV to 1.75 (#166)
+- `GPT::read_from` and `GPT::probe` now always seek to the end of the reader, to find the backup copy, even when the primary copy is valid, and a GPT whose used partitions all start at LBA 0 is read with an alignment of 1 instead of panicking (#165)
+- On a disk shorter than two sectors, which has no room for a primary header, `GPT::read_from` returns `Error::InvalidSignature` and `GPT::probe` reports it for the primary copy instead of the `Error::Io` of a short read (#165)
+- `GPT::read_from`, `GPT::probe`, `GPT::write_into`, `GPT::write_into_file`, `GPT::write_into_with_barrier`, `GPTHeader::read_partitions`, `GPTHeader::update_from` and the protective MBR writers are now loops over the sans-IO core, with the same signatures and errors. `GPT::check_partition_guids` sorts the GUIDs instead of using a `HashSet`, which `alloc` does not have (#165)
 - `GPTHeader::read_partitions` seeks once and reads the partition entry array a sector at a time, instead of seeking and reading once per entry as it did in v3.1.1. Peak heap is 19 984 bytes for `GPT::read_from` on a 128-entry table, against 19 624 in v3.1.1 (#149)
 - `GPTHeader::read_from` rejects a partition entry size other than 128 and an array larger than 16 MiB (#149)
 - Remove the `thiserror` dependency; `Error` and `BlockError` implement `core::fmt::Display` and `std::error::Error` by hand, with the same messages and sources (#149)
@@ -34,6 +38,10 @@ Changed:
 
 Added:
 
+- Support for `no_std` with `alloc`, and for async code, through a sans-IO core in which the caller does the I/O: `GPT::reader` and `GPT::probe_reader` ask for the sectors to read one at a time and fall back to the backup copy when the caller reports a sector it could not read with `fail`, and `GPT::write_steps` validates both copies then yields the sectors to write and a `Step::Barrier` after each copy (#165)
+- `GPT::new` and `GPTHeader::new` make a GPT for a disk of a given size, `GPTHeader::update_from_disk_size` lays a header out for one, and `GPT::patch_protective_mbr` and `GPT::patch_bootable_protective_mbr` patch the first sector in memory, all without I/O (#165)
+- `Error::Unreadable`, `Error::OutOfMemory`, `Error::InvalidBufferLength` and `Error::OutOfSequence`. A partition entry array that cannot be allocated now returns `Error::OutOfMemory` instead of aborting (#165)
+- Build for `thumbv7em-none-eabihf` without `std`, with and without `alloc`, in CI (#165)
 - `GPTHeader::from_bytes`/`to_bytes` over `&[u8; 92]`, `GPTPartitionEntry::from_bytes`/`to_bytes` over `&[u8; 128]` and `PartitionName::from_bytes`/`to_bytes` over `&[u8; 72]` (#149)
 - `Error::InvalidPartitionEntrySize`, `Error::InvalidPartitionEntryArraySize` and `Error::InvalidPartitionEntryCount` (#149)
 - `Error::InvalidSectorSize` (#137)

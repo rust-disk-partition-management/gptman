@@ -1,5 +1,6 @@
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, Flockable};
+use std::format;
 use std::fs;
 use std::io;
 use std::os::unix::fs::FileTypeExt;

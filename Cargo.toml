@@ -20,7 +20,13 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-freebsd"]
 name = "gptman"
 
 [features]
-default = [ "nix" ]
+default = ["std", "nix"]
+# Read and write GPTs on `std::io` types, and `Error::Io`
+std = ["alloc"]
+# The `GPT` type, to read, edit and write partition tables
+alloc = []
+# Disk device helpers for Linux and FreeBSD
+nix = ["std", "dep:nix"]
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["fs", "ioctl"], optional = true }

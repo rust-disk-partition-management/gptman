@@ -1,12 +1,32 @@
-#![doc = include_str!("../README.md")]
+#![cfg_attr(feature = "std", doc = include_str!("../README.md"))]
+#![cfg_attr(
+    not(feature = "std"),
+    doc = "Pure Rust library to read and modify GUID partition tables.\n\n\
+           Without the `std` feature, this page does not include the README: see \
+           <https://docs.rs/gptman> for the full documentation."
+)]
+#![no_std]
 #![deny(missing_docs)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-use std::cmp::Ordering;
-use std::collections::HashSet;
+#[cfg(feature = "alloc")]
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+
+#[cfg(feature = "alloc")]
+use alloc::{vec, vec::Vec};
+#[cfg(feature = "alloc")]
+use core::cmp::Ordering;
+#[cfg(feature = "alloc")]
+use core::iter::FusedIterator;
+use core::ops::RangeInclusive;
+#[cfg(feature = "alloc")]
+use core::ops::{Index, IndexMut};
+#[cfg(feature = "std")]
 use std::io;
+#[cfg(feature = "std")]
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::{Index, IndexMut, RangeInclusive};
 
 /// Linux specific helpers
 #[cfg(all(target_os = "linux", feature = "nix"))]
@@ -18,7 +38,9 @@ pub mod freebsd;
 
 mod crc32;
 
+#[cfg(feature = "alloc")]
 const DEFAULT_ALIGN: u64 = 2048;
+#[cfg(feature = "alloc")]
 const MAX_ALIGN: u64 = 16384;
 /// Maximum size (in bytes) of the partition entry array that is accepted on read or write.
 ///
@@ -29,6 +51,7 @@ const MAX_PARTITION_ENTRY_ARRAY_SIZE: u64 = 16 * 1024 * 1024;
 
 /// UEFI requires a GPT to reserve at least 16 KiB for the partition entry array. Smaller arrays
 /// written by other tools are still read, but gptman does not make new ones.
+#[cfg(feature = "alloc")]
 const MIN_PARTITION_ENTRY_ARRAY_SIZE: u64 = 16 * 1024;
 
 /// An error that can be produced while reading, writing or managing a GPT.
@@ -36,6 +59,9 @@ const MIN_PARTITION_ENTRY_ARRAY_SIZE: u64 = 16 * 1024;
 #[non_exhaustive]
 pub enum Error {
     /// I/O errors.
+    ///
+    /// Only with the `std` feature: without it, gptman does no I/O.
+    #[cfg(feature = "std")]
     Io(io::Error),
     /// An error that occurs when the signature of the GPT isn't what would be expected ("EFI
     /// PART").
@@ -112,11 +138,28 @@ pub enum Error {
     /// Use [`GPT::resize_partition_entry_array`] to change the number of partition entries rather
     /// than `number_of_partition_entries`: it lays the GPT out again.
     InvalidPartitionEntryArrayLayout,
+    /// A sector could not be read: the caller of a sans-IO reader such as [`GPTReader`] said so
+    /// with [`GPTReader::fail`].
+    ///
+    /// The argument is the LBA of the sector.
+    Unreadable(u64),
+    /// The memory for the partition entries could not be allocated.
+    ///
+    /// The argument is the number of entries the header describes, which comes from the disk.
+    OutOfMemory(u64),
+    /// A buffer given for a sector is not one sector long.
+    ///
+    /// The first argument is the length of the buffer, the second the sector size (in bytes).
+    InvalidBufferLength(usize, u64),
+    /// A sans-IO reader was fed or told of a failure after it asked for nothing more, or finished
+    /// before it was done.
+    OutOfSequence,
 }
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(feature = "std")]
             Error::Io(_) => f.write_str("generic I/O error"),
             Error::InvalidSignature => f.write_str("invalid signature"),
             Error::InvalidRevision => f.write_str("invalid revision"),
@@ -163,10 +206,23 @@ impl core::fmt::Display for Error {
                 MBR, the headers or the usable sectors, nor end past the last header, and the \
                 usable sectors must not be empty or hold a header",
             ),
+            Error::Unreadable(lba) => write!(f, "the sector at LBA {lba} could not be read"),
+            Error::OutOfMemory(count) => {
+                write!(f, "out of memory for an array of {count} partition entries")
+            }
+            Error::InvalidBufferLength(len, sector_size) => write!(
+                f,
+                "the buffer is {len} bytes long, not one sector of {sector_size} bytes"
+            ),
+            Error::OutOfSequence => f.write_str("sector fed out of sequence or read not finished"),
         }
     }
 }
 
+// NOTE: `core::error::Error` is stable only since Rust 1.81, and the MSRV is 1.75. std re-exports
+//       the same trait, so a std build implements it through std on any supported compiler, and
+//       only a build without std needs 1.81.
+#[cfg(feature = "std")]
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -176,6 +232,10 @@ impl std::error::Error for Error {
     }
 }
 
+#[cfg(not(feature = "std"))]
+impl core::error::Error for Error {}
+
+#[cfg(feature = "std")]
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Error {
         Error::Io(err)
@@ -183,7 +243,7 @@ impl From<io::Error> for Error {
 }
 
 /// The result of reading, writing or managing a GPT.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;
 
 /// A GUID Partition Table header as described on
 /// [Wikipedia's page](https://en.wikipedia.org/wiki/GUID_Partition_Table#Partition_table_header_(LBA_1)).
@@ -224,6 +284,7 @@ pub struct GPTHeader {
 }
 
 impl GPTHeader {
+    #[cfg(feature = "std")]
     /// Make a new GPT header based on a reader. (This operation does not write anything to disk!)
     ///
     /// # Errors
@@ -236,7 +297,39 @@ impl GPTHeader {
     where
         R: Read + Seek,
     {
-        let mut gpt = GPTHeader {
+        let mut gpt = GPTHeader::blank(disk_guid);
+        gpt.update_from(reader, sector_size)?;
+
+        Ok(gpt)
+    }
+
+    /// Make a new GPT header for a disk of `disk_size_bytes` bytes, without doing any I/O.
+    ///
+    /// With `std`, [`GPTHeader::new_from`] takes the disk size from the disk.
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// The disk has to be large enough for a GPT, or [`Error::DiskTooSmall`] is returned.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let header = gptman::GPTHeader::new(512, 100 * 512, [0xff; 16])
+    ///     .expect("could not make a GPT header");
+    /// assert_eq!(header.backup_lba, 99);
+    /// ```
+    pub fn new(sector_size: u64, disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<GPTHeader> {
+        let mut gpt = GPTHeader::blank(disk_guid);
+        gpt.update_from_disk_size(disk_size_bytes, sector_size)?;
+
+        Ok(gpt)
+    }
+
+    fn blank(disk_guid: [u8; 16]) -> GPTHeader {
+        GPTHeader {
             signature: [0x45, 0x46, 0x49, 0x20, 0x50, 0x41, 0x52, 0x54],
             revision: [0x00, 0x00, 0x01, 0x00],
             header_size: 92,
@@ -251,12 +344,10 @@ impl GPTHeader {
             number_of_partition_entries: 128,
             size_of_partition_entry: 128,
             partition_entry_array_crc32: 0,
-        };
-        gpt.update_from(reader, sector_size)?;
-
-        Ok(gpt)
+        }
     }
 
+    #[cfg(feature = "std")]
     /// Read a GPT header from a reader.
     ///
     /// The header is decoded and validated like [`GPTHeader::from_bytes`] does.
@@ -363,6 +454,7 @@ impl GPTHeader {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     /// Read and validate the partition entry array that belongs to this header.
     ///
     /// Seeks the reader to the array with `partition_entry_lba` and `sector_size`, reads the
@@ -381,49 +473,16 @@ impl GPTHeader {
     where
         R: Read + Seek + ?Sized,
     {
-        let sector_size_bytes = check_sector_size(sector_size)?;
-        self.check_partition_entry_array()?;
-
-        reader.seek(SeekFrom::Start(
-            self.partition_entry_lba
-                .checked_mul(sector_size)
-                .ok_or(Error::Overflow)?,
-        ))?;
-
-        // NOTE: the array is read and hashed a sector at a time rather than in one read, so the
-        //       peak memory is the returned entries plus one sector instead of twice the array.
-        //       That matters on the small heaps of the `no_std` targets this crate is moving
-        //       toward, and a sector is also the unit a disk device reads.
-        const ENTRY_SIZE: usize = 128;
-
-        let total = self.number_of_partition_entries as usize;
-        let entries_per_sector = sector_size_bytes / ENTRY_SIZE;
-        let mut partitions = Vec::with_capacity(total);
-        let mut crc = crc32::Crc32::new();
-        // NOTE: the last sector is read whole even when the array ends before it, because some
-        //       devices refuse to read part of a sector.
-        let mut buf = vec![0; sector_size_bytes];
-        for start in (0..total).step_by(entries_per_sector) {
-            let count = (total - start).min(entries_per_sector);
-            let len = count * ENTRY_SIZE;
-            reader.read_exact(&mut buf)?;
-            crc.update(&buf[..len]);
-            for bytes in buf[..len].chunks_exact(ENTRY_SIZE) {
-                partitions.push(GPTPartitionEntry::from_bytes(bytes.try_into().unwrap()));
-            }
+        let mut array = ArrayReader::new(self.clone(), sector_size)?;
+        let mut sectors = SectorReader::new(reader, sector_size);
+        while let Some(lba) = array.next_lba() {
+            array.feed(sectors.read(lba)?);
         }
 
-        let sum = crc.finalize();
-        if self.partition_entry_array_crc32 != sum {
-            return Err(Error::InvalidPartitionEntryArrayChecksum(
-                self.partition_entry_array_crc32,
-                sum,
-            ));
-        }
-
-        Ok(partitions)
+        array.finish()
     }
 
+    #[cfg(feature = "std")]
     /// Write the GPT header into a writer. This operation will update the CRC32 checksums of the
     /// current struct and seek to the location `primary_lba` before trying to write to disk.
     ///
@@ -456,9 +515,10 @@ impl GPTHeader {
         W: Write + Seek + ?Sized,
     {
         let chunks = self.prepare(sector_size, partitions)?;
-        write_chunks(writer, &chunks)
+        write_chunks(writer, sector_size, chunks)
     }
 
+    #[cfg(feature = "alloc")]
     // Checks that this copy of the GPT can be written, updates its CRC32 checksums and returns the
     // chunks to write (see `chunks`). Nothing is written, so a caller writing several copies can
     // prepare all of them before touching the disk.
@@ -466,7 +526,7 @@ impl GPTHeader {
         &mut self,
         sector_size: u64,
         partitions: &[GPTPartitionEntry],
-    ) -> Result<[(u64, Vec<u8>); 2]> {
+    ) -> Result<[Chunk; 2]> {
         if self.header_size != 92 {
             return Err(Error::InvalidHeaderSize);
         }
@@ -481,6 +541,7 @@ impl GPTHeader {
     // Nothing else checks the layout: `number_of_partition_entries` is a public field, and a header
     // read from a disk written by another tool can describe any layout, so writing such a copy
     // would overwrite a header or the start of the usable sectors.
+    #[cfg(feature = "alloc")]
     fn check_layout(&self, sector_size: u64) -> Result<()> {
         check_sector_size(sector_size)?;
 
@@ -513,14 +574,13 @@ impl GPTHeader {
         Ok(())
     }
 
-    // Returns the data to write for this copy of the GPT as (offset in bytes, data), in the order
-    // it must be written: the partition entry array first, the header last. A copy is valid only
-    // once its header matches its partition entry array, so the header is what commits it.
-    fn chunks(
-        &self,
-        sector_size: u64,
-        partitions: &[GPTPartitionEntry],
-    ) -> Result<[(u64, Vec<u8>); 2]> {
+    #[cfg(feature = "alloc")]
+    // Returns the data to write for this copy of the GPT, in the order it must be written: the
+    // partition entry array first, the header last. A copy is valid only once its header matches
+    // its partition entry array, so the header is what commits it.
+    //
+    // Every chunk starts at a byte offset that fits in a `u64`, so a std writer can seek to it.
+    fn chunks(&self, sector_size: u64, partitions: &[GPTPartitionEntry]) -> Result<[Chunk; 2]> {
         // NOTE: a sector size of zero would divide by zero in `next_multiple_of` below, and one
         //       smaller than the header would truncate it, and the caller of a raw
         //       `GPTHeader::write_into` is free to pass either.
@@ -537,19 +597,19 @@ impl GPTHeader {
         let mut header = self.to_bytes().to_vec();
         header.resize(sector_size_bytes, 0);
 
+        for lba in [self.partition_entry_lba, self.primary_lba] {
+            lba.checked_mul(sector_size).ok_or(Error::Overflow)?;
+        }
+
         Ok([
-            (
-                self.partition_entry_lba
-                    .checked_mul(sector_size)
-                    .ok_or(Error::Overflow)?,
-                entries,
-            ),
-            (
-                self.primary_lba
-                    .checked_mul(sector_size)
-                    .ok_or(Error::Overflow)?,
-                header,
-            ),
+            Chunk {
+                lba: self.partition_entry_lba,
+                data: entries,
+            },
+            Chunk {
+                lba: self.primary_lba,
+                data: header,
+            },
         ])
     }
 
@@ -612,6 +672,7 @@ impl GPTHeader {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     /// Updates the header to match the disk the seeker is on, reading its size from the end of it.
     /// `first_usable_lba`, `last_usable_lba`, `primary_lba`, `backup_lba`, `partition_entry_lba`
     /// will be updated after this operation. The partition entry array of a primary copy stays
@@ -631,12 +692,24 @@ impl GPTHeader {
         S: Seek + ?Sized,
     {
         check_sector_size(sector_size)?;
+        let len = seeker.seek(SeekFrom::End(0))?;
+
+        self.update_from_disk_size(len, sector_size)
+    }
+
+    /// Updates the header to match a disk of `disk_size_bytes` bytes, like
+    /// [`GPTHeader::update_from`] does but without doing any I/O.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`GPTHeader::update_from`], and the header is left unchanged on error.
+    pub fn update_from_disk_size(&mut self, disk_size_bytes: u64, sector_size: u64) -> Result<()> {
+        check_sector_size(sector_size)?;
         let array_sectors = (u64::from(self.number_of_partition_entries)
             * u64::from(self.size_of_partition_entry))
         .div_ceil(sector_size);
-        let len = seeker.seek(SeekFrom::End(0))? / sector_size;
 
-        let layout = self.layout(len, array_sectors)?;
+        let layout = self.layout(disk_size_bytes / sector_size, array_sectors)?;
         self.apply_layout(layout);
 
         Ok(())
@@ -719,17 +792,71 @@ fn check_sector_size(sector_size: u64) -> Result<usize> {
     usize::try_from(sector_size).map_err(|_| Error::InvalidSectorSize(sector_size))
 }
 
-// Writes the chunks returned by `GPTHeader::prepare`, in order.
-fn write_chunks<W>(writer: &mut W, chunks: &[(u64, Vec<u8>)]) -> Result<()>
+#[cfg(feature = "std")]
+fn write_chunks<W>(
+    writer: &mut W,
+    sector_size: u64,
+    chunks: impl IntoIterator<Item = Chunk>,
+) -> Result<()>
 where
     W: Write + Seek + ?Sized,
 {
-    for (offset, data) in chunks {
-        writer.seek(SeekFrom::Start(*offset))?;
-        writer.write_all(data)?;
+    for chunk in chunks {
+        write_chunk(writer, sector_size, &chunk)?;
     }
 
     Ok(())
+}
+
+#[cfg(feature = "std")]
+fn write_chunk<W>(writer: &mut W, sector_size: u64, chunk: &Chunk) -> Result<()>
+where
+    W: Write + Seek + ?Sized,
+{
+    let offset = chunk.lba.checked_mul(sector_size).ok_or(Error::Overflow)?;
+    writer.seek(SeekFrom::Start(offset))?;
+    writer.write_all(&chunk.data)?;
+
+    Ok(())
+}
+
+// Reads whole sectors for a sans-IO reader, seeking only when the sector asked for is not the one
+// that follows the last one read.
+#[cfg(feature = "std")]
+struct SectorReader<'a, R: ?Sized> {
+    reader: &'a mut R,
+    sector_size: u64,
+    buf: Vec<u8>,
+    next: Option<u64>,
+}
+
+#[cfg(feature = "std")]
+impl<'a, R> SectorReader<'a, R>
+where
+    R: Read + Seek + ?Sized,
+{
+    // The callers have checked the sector size with `check_sector_size`, so it fits in a `usize`.
+    fn new(reader: &'a mut R, sector_size: u64) -> SectorReader<'a, R> {
+        SectorReader {
+            reader,
+            sector_size,
+            buf: vec![0; sector_size as usize],
+            next: None,
+        }
+    }
+
+    fn read(&mut self, lba: u64) -> Result<&[u8]> {
+        // NOTE: after an error, the position of the reader is unknown.
+        let next = self.next.take();
+        if next != Some(lba) {
+            let offset = lba.checked_mul(self.sector_size).ok_or(Error::Overflow)?;
+            self.reader.seek(SeekFrom::Start(offset))?;
+        }
+        self.reader.read_exact(&mut self.buf)?;
+        self.next = lba.checked_add(1);
+
+        Ok(&self.buf)
+    }
 }
 
 /// A partition's name.
@@ -850,6 +977,7 @@ impl From<&str> for PartitionName {
 ///
 /// Basic usage:
 /// ```
+/// # #[cfg(feature = "std")] {
 /// let ss = 512;
 /// let data = vec![0; 100 * ss as usize];
 /// let mut cur = std::io::Cursor::new(data);
@@ -867,6 +995,7 @@ impl From<&str> for PartitionName {
 /// };
 ///
 /// assert_eq!(gpt[1].partition_name.to_string(), "A Robot Named Fight!");
+/// # }
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GPTPartitionEntry {
@@ -903,6 +1032,7 @@ impl GPTPartitionEntry {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -913,6 +1043,7 @@ impl GPTPartitionEntry {
     ///
     /// // NOTE: an empty partition entry is considered as not allocated
     /// assert!(gpt[1].is_unused());
+    /// # }
     /// ```
     pub fn empty() -> GPTPartitionEntry {
         GPTPartitionEntry {
@@ -925,6 +1056,7 @@ impl GPTPartitionEntry {
         }
     }
 
+    #[cfg(feature = "std")]
     /// Read a partition entry from the reader at the current position.
     ///
     /// The entry is decoded like [`GPTPartitionEntry::from_bytes`] does.
@@ -988,6 +1120,7 @@ impl GPTPartitionEntry {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1007,6 +1140,7 @@ impl GPTPartitionEntry {
     ///     gpt[1].size().ok(),
     ///     Some(gpt.header.last_usable_lba + 1 - gpt.header.first_usable_lba)
     /// );
+    /// # }
     /// ```
     pub fn size(&self) -> Result<u64> {
         if self.ending_lba < self.starting_lba {
@@ -1028,6 +1162,7 @@ impl GPTPartitionEntry {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1043,6 +1178,7 @@ impl GPTPartitionEntry {
     /// };
     ///
     /// assert_eq!(gpt[1].range().unwrap(), 2048..=4096);
+    /// # }
     /// ```
     pub fn range(&self) -> Result<RangeInclusive<u64>> {
         if self.is_unused() {
@@ -1057,6 +1193,7 @@ impl GPTPartitionEntry {
 }
 
 /// The outcome of reading each copy of a GPT, as returned by [`GPT::probe`].
+#[cfg(feature = "alloc")]
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct GPTProbe {
@@ -1077,6 +1214,7 @@ pub struct GPTProbe {
 ///
 /// Read an existing GPT on a reader and list its partitions:
 /// ```
+/// # #[cfg(feature = "std")] {
 /// let mut f = std::fs::File::open("tests/fixtures/disk1.img")
 ///     .expect("could not open disk");
 /// let gpt = gptman::GPT::find_from(&mut f)
@@ -1093,7 +1231,9 @@ pub struct GPTProbe {
 ///             p.starting_lba);
 ///     }
 /// }
+/// # }
 /// ```
+#[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GPT {
     /// Sector size of the disk.
@@ -1116,7 +1256,9 @@ pub struct GPT {
     pub align: u64,
 }
 
+#[cfg(feature = "alloc")]
 impl GPT {
+    #[cfg(feature = "std")]
     /// Make a new GPT based on a reader. (This operation does not write anything to disk!)
     ///
     /// # Errors
@@ -1130,30 +1272,100 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
     /// let gpt = gptman::GPT::new_from(&mut cur, ss as u64, [0xff; 16])
     ///     .expect("could not make a partition table");
+    /// # }
     /// ```
     pub fn new_from<R>(reader: &mut R, sector_size: u64, disk_guid: [u8; 16]) -> Result<GPT>
     where
         R: Read + Seek,
     {
         let header = GPTHeader::new_from(reader, sector_size, disk_guid)?;
-        let mut partitions = Vec::with_capacity(header.number_of_partition_entries as usize);
-        for _ in 0..header.number_of_partition_entries {
-            partitions.push(GPTPartitionEntry::empty());
-        }
 
-        Ok(GPT {
-            sector_size,
-            header,
-            partitions,
-            align: DEFAULT_ALIGN,
-        })
+        Ok(GPT::with_header(sector_size, header))
     }
 
+    /// Make a new GPT for a disk of `disk_size_bytes` bytes, without doing any I/O.
+    ///
+    /// With `std`, [`GPT::new_from`] takes the disk size from the disk.
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// The disk has to be large enough for a GPT, or [`Error::DiskTooSmall`] is returned.
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    /// ```
+    /// # #[cfg(feature = "alloc")] {
+    /// let ss = 512;
+    /// let gpt = gptman::GPT::new(ss, 100 * ss, [0xff; 16])
+    ///     .expect("could not make a partition table");
+    /// assert_eq!(gpt.header.backup_lba, 99);
+    /// # }
+    /// ```
+    pub fn new(sector_size: u64, disk_size_bytes: u64, disk_guid: [u8; 16]) -> Result<GPT> {
+        let header = GPTHeader::new(sector_size, disk_size_bytes, disk_guid)?;
+
+        Ok(GPT::with_header(sector_size, header))
+    }
+
+    fn with_header(sector_size: u64, header: GPTHeader) -> GPT {
+        GPT {
+            sector_size,
+            partitions: vec![
+                GPTPartitionEntry::empty();
+                header.number_of_partition_entries as usize
+            ],
+            header,
+            align: DEFAULT_ALIGN,
+        }
+    }
+
+    /// Start reading the GPT of a disk of `disk_size_bytes` bytes, without doing any I/O: the
+    /// returned reader asks for the sectors to read one at a time, and reads the backup copy when
+    /// the primary one cannot be read, as [`GPT::read_from`] does.
+    ///
+    /// With `std`, [`GPT::read_from`] does the I/O for you. See [`GPTReader`] for an example.
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    pub fn reader(sector_size: u64, disk_size_bytes: u64) -> Result<GPTReader> {
+        check_sector_size(sector_size)?;
+        Ok(GPTReader(Copies::new(
+            sector_size,
+            Ok(last_lba(disk_size_bytes, sector_size)),
+            false,
+        )?))
+    }
+
+    /// Start reading both copies of the GPT of a disk of `disk_size_bytes` bytes, without doing
+    /// any I/O, as [`GPT::probe`] does. The returned reader asks for the sectors to read one at a
+    /// time, like [`GPTReader`].
+    ///
+    /// # Errors
+    ///
+    /// The sector size has to be a power of two of at least 512 bytes, or
+    /// [`Error::InvalidSectorSize`] is returned.
+    pub fn probe_reader(sector_size: u64, disk_size_bytes: u64) -> Result<GPTProbeReader> {
+        check_sector_size(sector_size)?;
+        Ok(GPTProbeReader(Copies::new(
+            sector_size,
+            Ok(last_lba(disk_size_bytes, sector_size)),
+            true,
+        )?))
+    }
+
+    #[cfg(feature = "std")]
     /// Read the GPT on a reader. This function will try to read the backup header if the primary
     /// header could not be read.
     ///
@@ -1183,49 +1395,26 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let mut f = std::fs::File::open("tests/fixtures/disk1.img")
     ///     .expect("could not open disk");
     /// let gpt = gptman::GPT::read_from(&mut f, 512)
     ///     .expect("could not read the partition table");
+    /// # }
     /// ```
     pub fn read_from<R>(reader: &mut R, sector_size: u64) -> Result<GPT>
     where
         R: Read + Seek + ?Sized,
     {
-        use self::Error::*;
-
         check_sector_size(sector_size)?;
+        let last_lba = GPT::last_lba(reader, sector_size);
+        let mut copies = Copies::new(sector_size, last_lba, false)?;
+        copies.drive(reader);
 
-        GPT::read_primary(reader, sector_size).or_else(|primary_err| {
-            match GPT::read_backup(reader, sector_size) {
-                Ok(Some(gpt)) => Ok(gpt),
-                // The device is shorter than a sector, so there is no GPT on it. Ranking would
-                // return the primary's I/O error for its short read instead.
-                Ok(None) => Err(InvalidSignature),
-                Err(backup_err) => {
-                    // Neither copy could be read: a damaged GPT says more than an I/O error, and
-                    // an I/O error more than an absent GPT. The primary copy wins ties.
-                    fn rank(err: &Error) -> u8 {
-                        match err {
-                            InvalidSignature => 0,
-                            Io(_) => 1,
-                            // Every other error a read can meet comes from header fields or
-                            // checksums that cannot be right, so a GPT is there but damaged. A
-                            // variant added for a failure of the device rather than of its
-                            // content belongs with `Io`.
-                            _ => 2,
-                        }
-                    }
-                    Err(if rank(&primary_err) >= rank(&backup_err) {
-                        primary_err
-                    } else {
-                        backup_err
-                    })
-                }
-            }
-        })
+        GPTReader(copies).finish()
     }
 
+    #[cfg(feature = "std")]
     /// Read both copies of the GPT on a reader and report the outcome of each one.
     ///
     /// Where [`GPT::read_from`] returns the first copy that can be read, this function always
@@ -1252,6 +1441,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let mut f = std::fs::File::open("tests/fixtures/disk1.img")
     ///     .expect("could not open disk");
     /// let probe = gptman::GPT::probe(&mut f, 512)
@@ -1263,86 +1453,31 @@ impl GPT {
     ///     (Ok(_), Err(err)) => println!("the backup GPT cannot be read ({err})"),
     ///     (Err(_), Err(_)) => println!("neither copy can be read"),
     /// }
+    /// # }
     /// ```
     pub fn probe<R>(reader: &mut R, sector_size: u64) -> Result<GPTProbe>
     where
         R: Read + Seek + ?Sized,
     {
         check_sector_size(sector_size)?;
+        let last_lba = GPT::last_lba(reader, sector_size);
+        let mut copies = Copies::new(sector_size, last_lba, true)?;
+        copies.drive(reader);
 
-        let primary = GPT::read_primary(reader, sector_size);
-        // LBAs 0 and 1 hold the protective MBR and the primary header, never a backup.
-        let (last_lba, backup) = match GPT::last_lba(reader, sector_size) {
-            Ok(Some(lba)) if lba > 1 => (Some(lba), GPT::read_copy_at(reader, sector_size, lba)),
-            Ok(_) => (None, Err(Error::InvalidSignature)),
-            Err(err) => (None, Err(err)),
-        };
-        let backup = match (&primary, last_lba, backup) {
-            (Ok(primary), Some(last_lba), Err(err))
-                if primary.header.backup_lba > 1 && primary.header.backup_lba != last_lba =>
-            {
-                GPT::read_copy_at(reader, sector_size, primary.header.backup_lba).or(Err(err))
-            }
-            (.., backup) => backup,
-        };
-
-        Ok(GPTProbe { primary, backup })
+        GPTProbeReader(copies).finish()
     }
 
-    fn read_primary<R>(reader: &mut R, sector_size: u64) -> Result<GPT>
-    where
-        R: Read + Seek + ?Sized,
-    {
-        GPT::read_copy_at(reader, sector_size, 1)
-    }
-
-    // Returns `None` on a device shorter than a sector, which has no last sector to hold a backup
-    // header. The seeks are made here so that their errors are reported as the backup's.
-    fn read_backup<R>(reader: &mut R, sector_size: u64) -> Result<Option<GPT>>
-    where
-        R: Read + Seek + ?Sized,
-    {
-        GPT::last_lba(reader, sector_size)?
-            .map(|lba| GPT::read_copy_at(reader, sector_size, lba))
-            .transpose()
-    }
-
+    // The error of the seek is reported as the backup copy's, the only one that needs the size.
+    #[cfg(feature = "std")]
     fn last_lba<R>(reader: &mut R, sector_size: u64) -> Result<Option<u64>>
     where
         R: Read + Seek + ?Sized,
     {
         let len = reader.seek(SeekFrom::End(0))?;
-        Ok((len / sector_size).checked_sub(1))
+        Ok(last_lba(len, sector_size))
     }
 
-    // The callers have checked the sector size with `check_sector_size`, so it fits in a `usize`.
-    fn read_copy_at<R>(mut reader: &mut R, sector_size: u64, lba: u64) -> Result<GPT>
-    where
-        R: Read + Seek + ?Sized,
-    {
-        let offset = lba.checked_mul(sector_size).ok_or(Error::Overflow)?;
-        reader.seek(SeekFrom::Start(offset))?;
-        // The sector is read whole because some devices refuse partial reads. It is dropped
-        // before the partition entries are read, so it does not add to their peak memory.
-        let header = {
-            let mut sector = vec![0; sector_size as usize];
-            reader.read_exact(&mut sector)?;
-            GPTHeader::from_bytes(sector[..92].try_into().unwrap())?
-        };
-        if header.primary_lba != lba {
-            return Err(Error::InvalidHeaderLocation(header.primary_lba, lba));
-        }
-        let partitions = header.read_partitions(&mut reader, sector_size)?;
-        let align = GPT::find_alignment(&header, &partitions);
-
-        Ok(GPT {
-            sector_size,
-            header,
-            partitions,
-            align,
-        })
-    }
-
+    #[cfg(feature = "std")]
     /// Find the GPT on a reader. This function reads the GPT with a sector size of 512 and, if no
     /// GPT is found that way or the reader refuses to read 512-byte sectors, tries again with a
     /// sector size of 4096.
@@ -1369,6 +1504,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let mut f_512 = std::fs::File::open("tests/fixtures/disk1.img")
     ///     .expect("could not open disk");
     /// let gpt_512 = gptman::GPT::find_from(&mut f_512)
@@ -1378,6 +1514,7 @@ impl GPT {
     ///     .expect("could not open disk");
     /// let gpt_4096 = gptman::GPT::find_from(&mut f_4096)
     ///     .expect("could not read the partition table");
+    /// # }
     /// ```
     pub fn find_from<R>(mut reader: &mut R) -> Result<GPT>
     where
@@ -1416,17 +1553,18 @@ impl GPT {
         (1..=MAX_ALIGN.min(*lbas.iter().max().unwrap_or(&1)))
             .filter(|div| lbas.iter().all(|x| x % div == 0))
             .max()
-            .unwrap()
+            .unwrap_or(1)
     }
 
     fn check_partition_guids(&self) -> Result<()> {
-        let guids: Vec<_> = self
+        let mut guids: Vec<_> = self
             .partitions
             .iter()
             .filter(|x| x.is_used())
             .map(|x| x.unique_partition_guid)
             .collect();
-        if guids.len() != guids.iter().collect::<HashSet<_>>().len() {
+        guids.sort_unstable();
+        if guids.windows(2).any(|x| x[0] == x[1]) {
             return Err(Error::ConflictPartitionGUID);
         }
 
@@ -1469,6 +1607,7 @@ impl GPT {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     /// Write the GPT to a writer. This function seeks in the writer by itself to write the primary
     /// header and the backup header at their proper location.
     ///
@@ -1513,6 +1652,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1522,6 +1662,7 @@ impl GPT {
     /// // actually write:
     /// gpt.write_into(&mut cur)
     ///     .expect("could not write GPT to disk");
+    /// # }
     /// ```
     pub fn write_into<W>(&mut self, writer: &mut W) -> Result<GPTHeader>
     where
@@ -1530,6 +1671,7 @@ impl GPT {
         self.write_into_with_barrier(writer, |writer| writer.flush())
     }
 
+    #[cfg(feature = "std")]
     /// Write the GPT to a file or to a disk device. This function does the same as
     /// [`Self::write_into`] but calls [`std::fs::File::sync_data`] after each copy of the GPT has
     /// been written, so the first copy is on the disk before the second one is touched.
@@ -1545,6 +1687,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// # let mut f = tempfile::tempfile().unwrap();
     /// # f.set_len(100 * ss).unwrap();
@@ -1554,11 +1697,13 @@ impl GPT {
     ///
     /// gpt.write_into_file(&mut f)
     ///     .expect("could not write GPT to disk");
+    /// # }
     /// ```
     pub fn write_into_file(&mut self, file: &mut std::fs::File) -> Result<GPTHeader> {
         self.write_into_with_barrier(file, |file| file.sync_data())
     }
 
+    #[cfg(feature = "std")]
     /// Write the GPT to a writer, like [`Self::write_into`], but let the caller decide how the
     /// writes are made durable. This is the function to use if neither [`Self::write_into`] nor
     /// [`Self::write_into_file`] do what your writer or your operating system needs.
@@ -1587,6 +1732,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// # let mut f = tempfile::tempfile().unwrap();
     /// # f.set_len(100 * ss).unwrap();
@@ -1596,6 +1742,7 @@ impl GPT {
     ///
     /// gpt.write_into_with_barrier(&mut f, |f| f.sync_all())
     ///     .expect("could not write GPT to disk");
+    /// # }
     /// ```
     pub fn write_into_with_barrier<W, F>(
         &mut self,
@@ -1606,6 +1753,59 @@ impl GPT {
         W: Write + Seek + ?Sized,
         F: FnMut(&mut W) -> io::Result<()>,
     {
+        let steps = self.write_steps()?;
+        let other = steps.header.clone();
+        for step in steps {
+            match step {
+                Step::Write(chunk) => write_chunk(&mut writer, self.sector_size, &chunk)?,
+                Step::Barrier => barrier(writer)?,
+            }
+        }
+
+        Ok(other)
+    }
+
+    /// Validate both copies of the GPT, then return what to write to the disk, without doing any
+    /// I/O: the chunks of the copy that was not read (the backup one, most of the time), a
+    /// barrier, the chunks of the other copy and a second barrier.
+    ///
+    /// Each [`Chunk`] is a run of whole sectors that starts at its `lba`. At a [`Step::Barrier`],
+    /// return only when everything written so far is durable (flush the write cache of the
+    /// device), so that an interrupted write leaves at least one valid copy on the disk.
+    ///
+    /// Nothing is returned if either copy is invalid, so a disk is never left with half a GPT.
+    /// With `std`, [`GPT::write_into`], [`GPT::write_into_file`] and
+    /// [`GPT::write_into_with_barrier`] do the I/O for you.
+    ///
+    /// Note that the checksums are re-calculated, thus updating the header.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`GPT::write_into`].
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    /// ```
+    /// # #[cfg(feature = "alloc")] {
+    /// let ss = 512;
+    /// let mut disk = vec![0; 100 * ss];
+    /// let mut gpt = gptman::GPT::new(ss as u64, disk.len() as u64, [0xff; 16])
+    ///     .expect("could not make a partition table");
+    ///
+    /// for step in gpt.write_steps().expect("invalid partition table") {
+    ///     match step {
+    ///         gptman::Step::Write(chunk) => {
+    ///             let start = chunk.lba as usize * ss;
+    ///             disk[start..start + chunk.data.len()].copy_from_slice(&chunk.data);
+    ///         }
+    ///         // a disk in memory has nothing to flush
+    ///         gptman::Step::Barrier => {}
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn write_steps(&mut self) -> Result<WriteSteps> {
         self.check_partition_guids()?;
         self.check_partition_boundaries()?;
 
@@ -1626,14 +1826,22 @@ impl GPT {
         //       if the write is interrupted.
         //       Both copies are prepared before anything is written, so an error in either of
         //       them leaves the disk untouched.
-        let other_chunks = other.prepare(self.sector_size, &self.partitions)?;
-        let read_chunks = self.header.prepare(self.sector_size, &self.partitions)?;
-        write_chunks(&mut writer, &other_chunks)?;
-        barrier(writer)?;
-        write_chunks(&mut writer, &read_chunks)?;
-        barrier(writer)?;
+        let [other_array, other_header] = other.prepare(self.sector_size, &self.partitions)?;
+        let [read_array, read_header] = self.header.prepare(self.sector_size, &self.partitions)?;
 
-        Ok(other)
+        Ok(WriteSteps {
+            #[cfg(feature = "std")]
+            header: other,
+            steps: vec![
+                Step::Write(other_array),
+                Step::Write(other_header),
+                Step::Barrier,
+                Step::Write(read_array),
+                Step::Write(read_header),
+                Step::Barrier,
+            ]
+            .into_iter(),
+        })
     }
 
     /// Finds the partition where the given sector resides.
@@ -1658,6 +1866,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1681,6 +1890,7 @@ impl GPT {
     ///     gpt.find_free_sectors(),
     ///     vec![(gpt.header.first_usable_lba, 5), (gpt.header.last_usable_lba - 4, 5)]
     /// );
+    /// # }
     /// ```
     pub fn find_free_sectors(&self) -> Vec<(u64, u64)> {
         assert!(self.align > 0, "align must be greater than 0");
@@ -1732,6 +1942,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1752,6 +1963,7 @@ impl GPT {
     /// gpt.align = 1;
     ///
     /// assert_eq!(gpt.find_first_place(5), Some(gpt.header.first_usable_lba));
+    /// # }
     /// ```
     pub fn find_first_place(&self, size: u64) -> Option<u64> {
         self.find_free_sectors()
@@ -1769,6 +1981,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1789,6 +2002,7 @@ impl GPT {
     /// gpt.align = 1;
     ///
     /// assert_eq!(gpt.find_last_place(5), Some(gpt.header.last_usable_lba - 4));
+    /// # }
     /// ```
     pub fn find_last_place(&self, size: u64) -> Option<u64> {
         self.find_free_sectors()
@@ -1805,6 +2019,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1827,6 +2042,7 @@ impl GPT {
     /// // NOTE: the space as the end is more optimal because it will allow you to still be able to
     /// //       insert a bigger partition later
     /// assert_eq!(gpt.find_optimal_place(5), Some(gpt.header.last_usable_lba - 4));
+    /// # }
     /// ```
     pub fn find_optimal_place(&self, size: u64) -> Option<u64> {
         let mut slots = self
@@ -1845,6 +2061,7 @@ impl GPT {
     ///
     /// Basic usage:
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1859,6 +2076,7 @@ impl GPT {
     ///     gpt.get_maximum_partition_size().unwrap_or(0),
     ///     gpt.header.last_usable_lba + 1 - gpt.header.first_usable_lba
     /// );
+    /// # }
     /// ```
     pub fn get_maximum_partition_size(&self) -> Result<u64> {
         self.find_free_sectors()
@@ -1882,6 +2100,7 @@ impl GPT {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 100 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1897,6 +2116,7 @@ impl GPT {
     /// };
     ///
     /// assert_eq!(gpt.get_partition_byte_range(1).unwrap(), 1048576..=1049087);
+    /// # }
     /// ```
     pub fn get_partition_byte_range(&self, partition_number: u32) -> Result<RangeInclusive<u64>> {
         // NOTE: `number_of_partition_entries` is a public field that may not match the entries
@@ -1956,6 +2176,7 @@ impl GPT {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "std")] {
     /// let ss = 512;
     /// let data = vec![0; 4096 * ss as usize];
     /// let mut cur = std::io::Cursor::new(data);
@@ -1976,6 +2197,7 @@ impl GPT {
     ///     partition_name: "A Robot Named Fight!".into(),
     /// };
     /// gpt.write_into(&mut cur).expect("could not write GPT to disk");
+    /// # }
     /// ```
     pub fn resize_partition_entry_array(&mut self, count: u32) -> Result<()> {
         check_sector_size(self.sector_size)?;
@@ -2077,6 +2299,7 @@ impl GPT {
             .map(|(i, x)| (i as u32 + 1, x))
     }
 
+    #[cfg(feature = "std")]
     /// This function writes a protective MBR in the first sector of the disk: bytes 446 to 511
     /// are overwritten, and only the boot code (bytes 0 to 439) is kept as it is. The disk
     /// signature, the 2 bytes after it (440 to 445) and the rest of a sector larger than 512 bytes
@@ -2111,6 +2334,7 @@ impl GPT {
         self.write_protective_mbr_into_impl(&mut writer, false)
     }
 
+    #[cfg(feature = "std")]
     /// This function writes a protective MBR in the first sector of the disk, the same way
     /// [`Self::write_protective_mbr_into`] does.
     /// This function differs from [`Self::write_protective_mbr_into`] in that the partition in the
@@ -2136,16 +2360,12 @@ impl GPT {
         self.write_protective_mbr_into_impl(&mut writer, true)
     }
 
+    #[cfg(feature = "std")]
     fn write_protective_mbr_into_impl<W>(&self, writer: &mut W, bootable: bool) -> Result<()>
     where
         W: Read + Write + Seek + ?Sized,
     {
         let sector_size_bytes = check_sector_size(self.sector_size)?;
-        // NOTE: the backup header is in the last sector of the disk, and either header can be the
-        //       backup one depending on which copy the GPT was read from. The protective
-        //       partition covers every sector after the MBR, up to what fits in a u32.
-        let n_sectors =
-            u32::try_from(self.header.primary_lba.max(self.header.backup_lba)).unwrap_or(u32::MAX);
 
         let mut sector = vec![0; sector_size_bytes];
         writer.seek(SeekFrom::Start(0))?;
@@ -2159,6 +2379,70 @@ impl GPT {
                 Err(err) => return Err(err.into()),
             }
         }
+
+        self.patch_protective_mbr_impl(&mut sector, bootable)?;
+
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&sector)?;
+
+        Ok(())
+    }
+
+    /// Turn the first sector of the disk into a protective MBR, without doing any I/O: read the
+    /// sector, patch it with this function and write it back. It is patched the way
+    /// [`Self::write_protective_mbr_into`] patches it: only the boot code (bytes 0 to 439) is
+    /// kept.
+    ///
+    /// On a new disk, a sector of zeroes will do.
+    ///
+    /// # Errors
+    ///
+    /// The sector size (the `sector_size` field) has to be a power of two of at least 512 bytes,
+    /// or [`Error::InvalidSectorSize`] is returned.
+    ///
+    /// `sector` has to be one sector long, or [`Error::InvalidBufferLength`] is returned.
+    ///
+    /// # Examples
+    ///
+    /// Basic usage:
+    /// ```
+    /// # #[cfg(feature = "alloc")] {
+    /// let ss = 512;
+    /// let gpt = gptman::GPT::new(ss, 100 * ss, [0xff; 16])
+    ///     .expect("could not make a partition table");
+    ///
+    /// let mut sector = [0; 512];
+    /// gpt.patch_protective_mbr(&mut sector)
+    ///     .expect("could not make a protective MBR");
+    /// assert_eq!(sector[450], 0xee);
+    /// assert_eq!(sector[510..], [0x55, 0xaa]);
+    /// # }
+    /// ```
+    pub fn patch_protective_mbr(&self, sector: &mut [u8]) -> Result<()> {
+        self.patch_protective_mbr_impl(sector, false)
+    }
+
+    /// Turn the first sector of the disk into a protective MBR whose partition is marked as
+    /// bootable, without doing any I/O. See [`Self::patch_protective_mbr`] and
+    /// [`Self::write_bootable_protective_mbr_into`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::patch_protective_mbr`].
+    pub fn patch_bootable_protective_mbr(&self, sector: &mut [u8]) -> Result<()> {
+        self.patch_protective_mbr_impl(sector, true)
+    }
+
+    fn patch_protective_mbr_impl(&self, sector: &mut [u8], bootable: bool) -> Result<()> {
+        let sector_size_bytes = check_sector_size(self.sector_size)?;
+        if sector.len() != sector_size_bytes {
+            return Err(Error::InvalidBufferLength(sector.len(), self.sector_size));
+        }
+        // NOTE: the backup header is in the last sector of the disk, and either header can be the
+        //       backup one depending on which copy the GPT was read from. The protective
+        //       partition covers every sector after the MBR, up to what fits in a u32.
+        let n_sectors =
+            u32::try_from(self.header.primary_lba.max(self.header.backup_lba)).unwrap_or(u32::MAX);
 
         // NOTE: UEFI requires the disk signature, the 2 bytes after it and the rest of a sector
         //       larger than 512 bytes to be zero; only the boot code is left to its owner.
@@ -2176,9 +2460,6 @@ impl GPT {
         sector[458..462].copy_from_slice(&n_sectors.to_le_bytes());
         sector[462..510].fill(0);
         sector[510..512].copy_from_slice(&[0x55, 0xaa]); // signature
-
-        writer.seek(SeekFrom::Start(0))?;
-        writer.write_all(&sector)?;
 
         Ok(())
     }
@@ -2199,6 +2480,7 @@ impl GPT {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl Index<u32> for GPT {
     type Output = GPTPartitionEntry;
 
@@ -2208,6 +2490,7 @@ impl Index<u32> for GPT {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl IndexMut<u32> for GPT {
     fn index_mut(&mut self, i: u32) -> &mut GPTPartitionEntry {
         assert!(i != 0, "invalid partition index: 0");
@@ -2215,13 +2498,578 @@ impl IndexMut<u32> for GPT {
     }
 }
 
-#[cfg(test)]
+// The LBA of the last sector of a disk, `None` on a disk shorter than a sector.
+#[cfg(feature = "alloc")]
+fn last_lba(disk_size_bytes: u64, sector_size: u64) -> Option<u64> {
+    (disk_size_bytes / sector_size).checked_sub(1)
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct ArrayReader {
+    header: GPTHeader,
+    sector_size: usize,
+    partitions: Vec<GPTPartitionEntry>,
+    crc: crc32::Crc32,
+    next_lba: u64,
+}
+
+#[cfg(feature = "alloc")]
+impl ArrayReader {
+    const ENTRY_SIZE: usize = 128;
+
+    fn new(header: GPTHeader, sector_size: u64) -> Result<ArrayReader> {
+        let sector_size_bytes = check_sector_size(sector_size)?;
+        header.check_partition_entry_array()?;
+        // NOTE: a std reader seeks to the byte offset of the array, so the array must have one.
+        header
+            .partition_entry_lba
+            .checked_mul(sector_size)
+            .ok_or(Error::Overflow)?;
+
+        // NOTE: the number of entries comes from the disk. `check_partition_entry_array` caps the
+        //       array at 16 MiB, which a small heap still cannot always hold, and a failed
+        //       allocation must not abort a kernel or a bootloader.
+        let total = header.number_of_partition_entries;
+        let mut partitions = Vec::new();
+        partitions
+            .try_reserve_exact(total as usize)
+            .map_err(|_| Error::OutOfMemory(total.into()))?;
+
+        Ok(ArrayReader {
+            next_lba: header.partition_entry_lba,
+            header,
+            sector_size: sector_size_bytes,
+            partitions,
+            crc: crc32::Crc32::new(),
+        })
+    }
+
+    fn next_lba(&self) -> Option<u64> {
+        (self.partitions.len() < self.header.number_of_partition_entries as usize)
+            .then_some(self.next_lba)
+    }
+
+    // NOTE: the array is read and hashed a sector at a time rather than in one read, so the peak
+    //       memory is the entries plus one sector instead of twice the array. The last sector is
+    //       read whole even when the array ends before it, because some devices refuse to read
+    //       part of a sector.
+    fn feed(&mut self, sector: &[u8]) {
+        let total = self.header.number_of_partition_entries as usize;
+        let count = (total - self.partitions.len()).min(self.sector_size / Self::ENTRY_SIZE);
+        let bytes = &sector[..count * Self::ENTRY_SIZE];
+        self.crc.update(bytes);
+        for entry in bytes.chunks_exact(Self::ENTRY_SIZE) {
+            self.partitions
+                .push(GPTPartitionEntry::from_bytes(entry.try_into().unwrap()));
+        }
+        // NOTE: the array starts at a byte offset that fits in a `u64` and spans at most 16 MiB,
+        //       so its LBAs cannot overflow.
+        self.next_lba += 1;
+    }
+
+    fn finish(self) -> Result<Vec<GPTPartitionEntry>> {
+        let sum = self.crc.finalize();
+        if self.header.partition_entry_array_crc32 != sum {
+            return Err(Error::InvalidPartitionEntryArrayChecksum(
+                self.header.partition_entry_array_crc32,
+                sum,
+            ));
+        }
+
+        Ok(self.partitions)
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+enum CopyReader {
+    Header(u64),
+    Array(ArrayReader),
+}
+
+#[cfg(feature = "alloc")]
+impl CopyReader {
+    fn next_lba(&self) -> u64 {
+        match self {
+            CopyReader::Header(lba) => *lba,
+            CopyReader::Array(array) => array
+                .next_lba()
+                .expect("a finished array is turned into a GPT"),
+        }
+    }
+
+    fn feed(&mut self, sector: &[u8], sector_size: u64) -> Result<Option<GPT>> {
+        if let CopyReader::Header(lba) = *self {
+            let header = GPTHeader::from_bytes(sector[..92].try_into().unwrap())?;
+            if header.primary_lba != lba {
+                return Err(Error::InvalidHeaderLocation(header.primary_lba, lba));
+            }
+            *self = CopyReader::Array(ArrayReader::new(header, sector_size)?);
+        } else if let CopyReader::Array(array) = self {
+            array.feed(sector);
+        }
+
+        match self {
+            CopyReader::Array(array) if array.next_lba().is_none() => {
+                // NOTE: the copy is over, so the reader left behind is never asked for anything.
+                let CopyReader::Array(array) = core::mem::replace(self, CopyReader::Header(0))
+                else {
+                    unreachable!()
+                };
+                let header = array.header.clone();
+                let partitions = array.finish()?;
+                let align = GPT::find_alignment(&header, &partitions);
+                Ok(Some(GPT {
+                    sector_size,
+                    header,
+                    partitions,
+                    align,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+enum Stage {
+    Primary(CopyReader),
+    Backup(CopyReader),
+    // The backup copy of a probe, at the `backup_lba` of a valid primary header, after the last
+    // sector held no valid one.
+    BackupRetry(CopyReader),
+    Done,
+}
+
+// The state machine of `GPTReader` and `GPTProbeReader`: they differ only in whether the backup
+// copy is read when the primary one is valid.
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+struct Copies {
+    sector_size: u64,
+    // `Err` when a std reader could not find the size of the disk: it is the backup's error.
+    last_lba: Option<Result<Option<u64>>>,
+    probe: bool,
+    stage: Stage,
+    primary: Option<Result<GPT>>,
+    // `None` when the disk is shorter than a sector, and has no last sector for a backup.
+    backup: Option<Result<GPT>>,
+    // The error of the last sector while the backup of a probe is looked for at `backup_lba`.
+    retry_err: Option<Error>,
+}
+
+#[cfg(feature = "alloc")]
+impl Copies {
+    fn new(sector_size: u64, last_lba: Result<Option<u64>>, probe: bool) -> Result<Copies> {
+        check_sector_size(sector_size)?;
+        let mut copies = Copies {
+            sector_size,
+            last_lba: Some(last_lba),
+            probe,
+            stage: Stage::Done,
+            primary: None,
+            backup: None,
+            retry_err: None,
+        };
+        copies.start(1, Stage::Primary);
+        // NOTE: a disk shorter than two sectors has no LBA 1, so there is nothing to ask the
+        //       caller for: it holds no primary GPT.
+        if matches!(copies.last_lba, Some(Ok(None | Some(0)))) {
+            copies.done(Err(Error::InvalidSignature));
+        }
+
+        Ok(copies)
+    }
+
+    // A header LBA without a byte offset fails at once, as a std reader cannot seek to it.
+    fn start(&mut self, lba: u64, stage: fn(CopyReader) -> Stage) {
+        self.stage = stage(CopyReader::Header(lba));
+        if lba.checked_mul(self.sector_size).is_none() {
+            self.done(Err(Error::Overflow));
+        }
+    }
+
+    fn next_lba(&self) -> Option<u64> {
+        match &self.stage {
+            Stage::Primary(copy) | Stage::Backup(copy) | Stage::BackupRetry(copy) => {
+                Some(copy.next_lba())
+            }
+            Stage::Done => None,
+        }
+    }
+
+    fn copy(&mut self) -> Result<&mut CopyReader> {
+        match &mut self.stage {
+            Stage::Primary(copy) | Stage::Backup(copy) | Stage::BackupRetry(copy) => Ok(copy),
+            Stage::Done => Err(Error::OutOfSequence),
+        }
+    }
+
+    fn feed(&mut self, sector: &[u8]) -> Result<()> {
+        let sector_size = self.sector_size;
+        let copy = self.copy()?;
+        if sector.len() as u64 != sector_size {
+            return Err(Error::InvalidBufferLength(sector.len(), sector_size));
+        }
+        match copy.feed(sector, sector_size) {
+            Ok(None) => {}
+            Ok(Some(gpt)) => self.done(Ok(gpt)),
+            Err(err) => self.done(Err(err)),
+        }
+
+        Ok(())
+    }
+
+    fn fail(&mut self, err: Error) -> Result<()> {
+        self.copy()?;
+        self.done(Err(err));
+
+        Ok(())
+    }
+
+    fn done(&mut self, result: Result<GPT>) {
+        match core::mem::replace(&mut self.stage, Stage::Done) {
+            Stage::Primary(_) => {
+                let read_backup = self.probe || result.is_err();
+                self.primary = Some(result);
+                if !read_backup {
+                    return;
+                }
+                match self.last_lba.take().expect("the size is taken once") {
+                    // LBAs 0 and 1 hold the protective MBR and the primary header, so a probe
+                    // never takes them for a backup. `GPT::read_from` always did, and still does.
+                    Ok(Some(lba)) if !self.probe || lba > 1 => {
+                        self.last_lba = Some(Ok(Some(lba)));
+                        self.start(lba, Stage::Backup);
+                    }
+                    Ok(None) if !self.probe => {}
+                    Ok(_) => self.backup = Some(Err(Error::InvalidSignature)),
+                    Err(err) => self.backup = Some(Err(err)),
+                }
+            }
+            Stage::Backup(_) => {
+                let last_lba = self.last_lba.take().and_then(|x| x.ok()).flatten();
+                let retry = match (&self.primary, last_lba, &result) {
+                    (Some(Ok(primary)), Some(last_lba), Err(_))
+                        if self.probe
+                            && primary.header.backup_lba > 1
+                            && primary.header.backup_lba != last_lba =>
+                    {
+                        Some(primary.header.backup_lba)
+                    }
+                    _ => None,
+                };
+                match (retry, result) {
+                    (Some(lba), Err(err)) => {
+                        self.retry_err = Some(err);
+                        self.start(lba, Stage::BackupRetry);
+                    }
+                    (_, result) => self.backup = Some(result),
+                }
+            }
+            Stage::BackupRetry(_) => {
+                let err = self
+                    .retry_err
+                    .take()
+                    .expect("the retry keeps the first error");
+                self.backup = Some(result.or(Err(err)));
+            }
+            Stage::Done => unreachable!("a finished read records nothing"),
+        }
+    }
+
+    #[cfg(feature = "std")]
+    fn drive<R>(&mut self, reader: &mut R)
+    where
+        R: Read + Seek + ?Sized,
+    {
+        let mut sectors = SectorReader::new(reader, self.sector_size);
+        while let Some(lba) = self.next_lba() {
+            let result = match sectors.read(lba) {
+                Ok(sector) => self.feed(sector),
+                Err(err) => self.fail(err),
+            };
+            result.expect("the reader asked for this sector");
+        }
+    }
+}
+
+/// A sans-IO reader of the GPT of a disk, returned by [`GPT::reader`].
+///
+/// It asks for one sector at a time: call [`next_lba`](Self::next_lba), read that sector whole
+/// and [`feed`](Self::feed) it, or call [`fail`](Self::fail) if it cannot be read, until
+/// `next_lba` returns `None`. Then [`finish`](Self::finish) returns the GPT. When the primary copy
+/// cannot be read, the reader asks for the backup copy, at the end of the disk.
+///
+/// # Examples
+///
+/// Basic usage:
+/// ```
+/// # #[cfg(feature = "alloc")] {
+/// // a disk in memory, standing in for your block device
+/// let ss = 512;
+/// let mut disk = vec![0; 100 * ss];
+/// let mut gpt = gptman::GPT::new(ss as u64, disk.len() as u64, [0xff; 16])
+///     .expect("could not make a partition table");
+/// for step in gpt.write_steps().expect("invalid partition table") {
+///     if let gptman::Step::Write(chunk) = step {
+///         let start = chunk.lba as usize * ss;
+///         disk[start..start + chunk.data.len()].copy_from_slice(&chunk.data);
+///     }
+/// }
+///
+/// let mut reader = gptman::GPT::reader(ss as u64, disk.len() as u64)
+///     .expect("invalid sector size");
+/// while let Some(lba) = reader.next_lba() {
+///     let start = lba as usize * ss;
+///     match disk.get(start..start + ss) {
+///         Some(sector) => reader.feed(sector).expect("not the sector asked for"),
+///         // the sector cannot be read: the reader moves on to the backup copy
+///         None => reader.fail().expect("not the sector asked for"),
+///     }
+/// }
+/// let read = reader.finish().expect("could not read the partition table");
+/// assert_eq!(read, gpt);
+/// # }
+/// ```
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct GPTReader(Copies);
+
+#[cfg(feature = "alloc")]
+impl GPTReader {
+    /// Return the LBA of the next sector to read, or `None` when the read is over.
+    pub fn next_lba(&self) -> Option<u64> {
+        self.0.next_lba()
+    }
+
+    /// Give the reader the whole sector at the LBA [`next_lba`](Self::next_lba) returned.
+    ///
+    /// A copy of the GPT that turns out to be damaged is not an error here: the reader moves on
+    /// to the backup copy, and [`finish`](Self::finish) reports the error if neither copy can be
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfSequence`] is returned if the read is over, and
+    /// [`Error::InvalidBufferLength`] if `sector` is not one sector long. Nothing changes then.
+    pub fn feed(&mut self, sector: &[u8]) -> Result<()> {
+        self.0.feed(sector)
+    }
+
+    /// Tell the reader that the sector at the LBA [`next_lba`](Self::next_lba) returned cannot be
+    /// read. The copy of the GPT it belongs to is then given up, with the error
+    /// [`Error::Unreadable`]. The reader then moves on to the backup copy, unless the backup copy
+    /// is the one that failed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfSequence`] is returned if the read is over.
+    pub fn fail(&mut self) -> Result<()> {
+        let lba = self.0.next_lba().ok_or(Error::OutOfSequence)?;
+        self.0.fail(Error::Unreadable(lba))
+    }
+
+    /// Return the GPT read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfSequence`] is returned if the read is not over.
+    ///
+    /// When neither the primary nor the backup GPT can be read, the error that describes the disk
+    /// is returned, as [`GPT::read_from`] does: a damaged GPT over a sector that could not be read
+    /// ([`Error::Unreadable`]), that over [`Error::InvalidSignature`], and the primary copy's
+    /// error over the backup's when the two are of the same kind.
+    pub fn finish(self) -> Result<GPT> {
+        use self::Error::*;
+
+        let Copies {
+            stage,
+            primary,
+            backup,
+            ..
+        } = self.0;
+        if !matches!(stage, Stage::Done) {
+            return Err(OutOfSequence);
+        }
+        let primary_err = match primary.expect("the primary copy is read first") {
+            Ok(gpt) => return Ok(gpt),
+            Err(err) => err,
+        };
+        match backup {
+            Some(Ok(gpt)) => Ok(gpt),
+            // The device is shorter than a sector, so there is no GPT on it.
+            None => Err(InvalidSignature),
+            Some(Err(backup_err)) => {
+                // Neither copy could be read: a damaged GPT says more than an I/O error, and
+                // an I/O error more than an absent GPT. The primary copy wins ties.
+                fn rank(err: &Error) -> u8 {
+                    match err {
+                        InvalidSignature => 0,
+                        #[cfg(feature = "std")]
+                        Io(_) => 1,
+                        Unreadable(_) | OutOfMemory(_) => 1,
+                        // Every other error a read can meet comes from header fields or
+                        // checksums that cannot be right, so a GPT is there but damaged. A
+                        // variant added for a failure of the device rather than of its
+                        // content belongs with `Io`.
+                        _ => 2,
+                    }
+                }
+                Err(if rank(&primary_err) >= rank(&backup_err) {
+                    primary_err
+                } else {
+                    backup_err
+                })
+            }
+        }
+    }
+}
+
+/// A sans-IO reader of both copies of the GPT of a disk, returned by [`GPT::probe_reader`].
+///
+/// It is driven like a [`GPTReader`], but always reads both copies and finishes into a
+/// [`GPTProbe`], as [`GPT::probe`] does.
+///
+/// # Examples
+///
+/// Basic usage:
+/// ```
+/// # #[cfg(feature = "alloc")] {
+/// let ss = 512;
+/// let disk = vec![0; 100 * ss];
+///
+/// let mut reader = gptman::GPT::probe_reader(ss as u64, disk.len() as u64)
+///     .expect("invalid sector size");
+/// while let Some(lba) = reader.next_lba() {
+///     let start = lba as usize * ss;
+///     reader.feed(&disk[start..start + ss]).expect("not the sector asked for");
+/// }
+/// let probe = reader.finish().expect("the read is not over");
+/// assert!(probe.primary.is_err());
+/// assert!(probe.backup.is_err());
+/// # }
+/// ```
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct GPTProbeReader(Copies);
+
+#[cfg(feature = "alloc")]
+impl GPTProbeReader {
+    /// Return the LBA of the next sector to read, or `None` when the read is over.
+    pub fn next_lba(&self) -> Option<u64> {
+        self.0.next_lba()
+    }
+
+    /// Give the reader the whole sector at the LBA [`next_lba`](Self::next_lba) returned.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`GPTReader::feed`].
+    pub fn feed(&mut self, sector: &[u8]) -> Result<()> {
+        self.0.feed(sector)
+    }
+
+    /// Tell the reader that the sector at the LBA [`next_lba`](Self::next_lba) returned cannot be
+    /// read: the copy it belongs to gets the error [`Error::Unreadable`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfSequence`] is returned if the read is over.
+    pub fn fail(&mut self) -> Result<()> {
+        let lba = self.0.next_lba().ok_or(Error::OutOfSequence)?;
+        self.0.fail(Error::Unreadable(lba))
+    }
+
+    /// Return the outcome of reading each copy.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfSequence`] is returned if the read is not over.
+    pub fn finish(self) -> Result<GPTProbe> {
+        let Copies {
+            stage,
+            primary,
+            backup,
+            ..
+        } = self.0;
+        if !matches!(stage, Stage::Done) {
+            return Err(Error::OutOfSequence);
+        }
+
+        Ok(GPTProbe {
+            primary: primary.expect("the primary copy is read first"),
+            backup: backup.expect("a probe always settles the backup copy"),
+        })
+    }
+}
+
+/// A run of whole sectors to write to the disk, produced by [`GPT::write_steps`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    /// LBA of the first sector, in sectors of the GPT's `sector_size`.
+    pub lba: u64,
+    /// The bytes to write, a whole number of sectors.
+    pub data: Vec<u8>,
+}
+
+/// A step of writing a GPT, produced by [`GPT::write_steps`].
+///
+/// This enum is deliberately not `#[non_exhaustive]`: a `match` that forgets the barrier does not
+/// compile.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Write these sectors.
+    Write(Chunk),
+    /// Return only once everything written so far is durable: flush the write cache of the
+    /// device.
+    Barrier,
+}
+
+/// An iterator over the steps of writing a GPT, created by [`GPT::write_steps`], which validated both
+/// copies.
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+pub struct WriteSteps {
+    // The header of the copy written first, which `GPT::write_into` returns.
+    #[cfg(feature = "std")]
+    header: GPTHeader,
+    steps: vec::IntoIter<Step>,
+}
+
+#[cfg(feature = "alloc")]
+impl Iterator for WriteSteps {
+    type Item = Step;
+
+    fn next(&mut self) -> Option<Step> {
+        self.steps.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.steps.size_hint()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl ExactSizeIterator for WriteSteps {}
+
+#[cfg(feature = "alloc")]
+impl FusedIterator for WriteSteps {}
+
+#[cfg(all(test, feature = "std"))]
 mod test {
     #![allow(clippy::disallowed_names)]
 
     use super::*;
+    use std::format;
     use std::fs;
     use std::mem::size_of;
+    use std::string::{String, ToString};
+    use std::vec::Vec;
 
     const DISK1: &str = "tests/fixtures/disk1.img";
     const DISK2: &str = "tests/fixtures/disk2.img";
@@ -2542,7 +3390,7 @@ mod test {
         let err = GPT::read_from(&mut reader, 512).unwrap_err();
         assert_eq!(checksum_error(err), primary_err);
 
-        // a device shorter than a sector holds no GPT, even though reading the primary failed
+        // a device shorter than a sector holds no GPT
         assert!(matches!(read(vec![0; 100]), Error::InvalidSignature));
     }
 
@@ -2613,7 +3461,7 @@ mod test {
 
         // a device shorter than a sector has no backup copy
         let probe = GPT::probe(&mut io::Cursor::new(vec![0; 100]), 512).unwrap();
-        assert!(matches!(probe.primary, Err(Error::Io(_))));
+        assert!(matches!(probe.primary, Err(Error::InvalidSignature)));
         assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
 
         // the last sector of a two-sector device holds the primary header, not a backup
@@ -4568,7 +5416,406 @@ mod test {
     }
 }
 
-#[cfg(doctest)]
+// These tests use no std, so that they run in every feature set that has the `GPT` type.
+#[cfg(all(test, feature = "alloc"))]
+mod sans_io_test {
+    use super::*;
+
+    const DISK1: &[u8] = include_bytes!("../tests/fixtures/disk1.img");
+    const DISK2: &[u8] = include_bytes!("../tests/fixtures/disk2.img");
+
+    // The sectors of a disk in memory, with the LBAs that cannot be read.
+    struct Disk<'a> {
+        data: &'a [u8],
+        ss: usize,
+        bad: &'a [u64],
+    }
+
+    impl Disk<'_> {
+        fn sector(&self, lba: u64) -> Option<&[u8]> {
+            if self.bad.contains(&lba) {
+                return None;
+            }
+            let start = usize::try_from(lba).ok()?.checked_mul(self.ss)?;
+            self.data.get(start..start.checked_add(self.ss)?)
+        }
+
+        fn read(&self) -> Result<GPT> {
+            let mut reader = GPT::reader(self.ss as u64, self.data.len() as u64)?;
+            while let Some(lba) = reader.next_lba() {
+                match self.sector(lba) {
+                    Some(sector) => reader.feed(sector)?,
+                    None => reader.fail()?,
+                }
+            }
+            reader.finish()
+        }
+
+        fn probe(&self) -> Result<GPTProbe> {
+            let mut reader = GPT::probe_reader(self.ss as u64, self.data.len() as u64)?;
+            while let Some(lba) = reader.next_lba() {
+                match self.sector(lba) {
+                    Some(sector) => reader.feed(sector)?,
+                    None => reader.fail()?,
+                }
+            }
+            reader.finish()
+        }
+    }
+
+    fn disk(data: &[u8], ss: usize) -> Disk<'_> {
+        Disk { data, ss, bad: &[] }
+    }
+
+    fn write(gpt: &mut GPT, data: &mut [u8]) -> Vec<Step> {
+        let ss = gpt.sector_size as usize;
+        let steps: Vec<Step> = gpt.write_steps().unwrap().collect();
+        for step in &steps {
+            if let Step::Write(chunk) = step {
+                let start = chunk.lba as usize * ss;
+                data[start..start + chunk.data.len()].copy_from_slice(&chunk.data);
+            }
+        }
+        steps
+    }
+
+    fn used(gpt: &mut GPT, i: u32, starting_lba: u64, ending_lba: u64) {
+        gpt[i] = GPTPartitionEntry {
+            partition_type_guid: [0xef; 16],
+            unique_partition_guid: [i as u8; 16],
+            starting_lba,
+            ending_lba,
+            attribute_bits: 0,
+            partition_name: "part".into(),
+        };
+    }
+
+    #[test]
+    fn read_the_fixtures() {
+        for (data, ss) in [(DISK1, 512), (DISK2, 4096)] {
+            let gpt = disk(data, ss).read().unwrap();
+            assert!(gpt.is_primary());
+            assert_eq!(gpt.sector_size, ss as u64);
+            assert!(gpt.iter().any(|(_, x)| x.is_used()));
+        }
+    }
+
+    #[test]
+    fn read_partitions_that_all_start_at_lba_0() {
+        let ss = 512;
+        let mut data = vec![0; 200 * ss];
+        let mut gpt = GPT::new(ss as u64, data.len() as u64, [0xab; 16]).unwrap();
+        let first = gpt.header.first_usable_lba;
+        used(&mut gpt, 1, first, first + 9);
+        write(&mut gpt, &mut data);
+
+        // NOTE: `write_steps` refuses a partition before the first usable LBA, so both copies
+        //       are patched on the disk with checksums that match.
+        let last_lba = data.len() / ss - 1;
+        for lba in [1, last_lba] {
+            let at = lba * ss;
+            let mut header = GPTHeader::from_bytes(data[at..at + 92].try_into().unwrap()).unwrap();
+            let array = header.partition_entry_lba as usize * ss;
+            let mut partitions: Vec<_> = data[array..]
+                .chunks_exact(128)
+                .take(header.number_of_partition_entries as usize)
+                .map(|x| GPTPartitionEntry::from_bytes(x.try_into().unwrap()))
+                .collect();
+            partitions[0].starting_lba = 0;
+            data[array..array + 128].copy_from_slice(&partitions[0].to_bytes());
+            header
+                .update_partition_entry_array_crc32(&partitions)
+                .unwrap();
+            header.update_crc32_checksum();
+            data[at..at + 92].copy_from_slice(&header.to_bytes());
+        }
+
+        let read = disk(&data, ss).read().unwrap();
+        assert!(read.is_primary());
+        assert_eq!(read[1].starting_lba, 0);
+        assert_eq!(read.align, 1);
+    }
+
+    #[test]
+    fn write_then_read_back() {
+        for ss in [512, 4096] {
+            let mut data = vec![0; 200 * ss];
+            let mut gpt = GPT::new(ss as u64, data.len() as u64, [0xab; 16]).unwrap();
+            gpt.align = 1;
+            let (first, last) = (gpt.header.first_usable_lba, gpt.header.last_usable_lba);
+            used(&mut gpt, 1, first, first + 9);
+            used(&mut gpt, 128, last, last);
+            write(&mut gpt, &mut data);
+
+            let read = disk(&data, ss).read().unwrap();
+            assert_eq!(read.header, gpt.header);
+            assert_eq!(read.partitions, gpt.partitions);
+        }
+    }
+
+    #[test]
+    fn write_steps_write_the_other_copy_first_with_a_barrier_after_each_copy() {
+        for ss in [512, 4096] {
+            let mut data = vec![0; 200 * ss];
+            let mut gpt = GPT::new(ss as u64, data.len() as u64, [0xab; 16]).unwrap();
+            let steps = write(&mut gpt, &mut data);
+            let lbas: Vec<Option<u64>> = steps
+                .iter()
+                .map(|x| match x {
+                    Step::Write(chunk) => {
+                        assert_eq!(chunk.data.len() % ss, 0);
+                        Some(chunk.lba)
+                    }
+                    Step::Barrier => None,
+                })
+                .collect();
+            let h = &gpt.header;
+            assert_eq!(
+                lbas,
+                [
+                    Some(h.last_usable_lba + 1),
+                    Some(h.backup_lba),
+                    None,
+                    Some(2),
+                    Some(1),
+                    None
+                ]
+            );
+
+            // a GPT read from its backup copy writes the primary copy first
+            data[ss..2 * ss].fill(0);
+            let mut backup = disk(&data, ss).read().unwrap();
+            assert!(backup.is_backup());
+            let steps = write(&mut backup, &mut data);
+            assert_eq!(
+                steps[1],
+                Step::Write(Chunk {
+                    lba: 1,
+                    data: data[ss..2 * ss].to_vec()
+                })
+            );
+            assert!(disk(&data, ss).read().unwrap().is_primary());
+        }
+    }
+
+    #[test]
+    fn write_steps_validate_both_copies_before_yielding_anything() {
+        let mut gpt = GPT::new(512, 200 * 512, [0xab; 16]).unwrap();
+        used(&mut gpt, 1, 40, 50);
+        used(&mut gpt, 2, 45, 60);
+        assert!(matches!(
+            gpt.write_steps(),
+            Err(Error::InvalidPartitionBoundaries)
+        ));
+
+        let mut gpt = GPT::new(512, 200 * 512, [0xab; 16]).unwrap();
+        used(&mut gpt, 1, 40, 50);
+        used(&mut gpt, 2, 60, 70);
+        gpt[2].unique_partition_guid = gpt[1].unique_partition_guid;
+        assert!(matches!(
+            gpt.write_steps(),
+            Err(Error::ConflictPartitionGUID)
+        ));
+
+        let mut gpt = GPT::new(512, 200 * 512, [0xab; 16]).unwrap();
+        gpt.header.number_of_partition_entries = 1024;
+        assert!(matches!(
+            gpt.write_steps(),
+            Err(Error::InvalidPartitionEntryCount(128, 1024))
+                | Err(Error::InvalidPartitionEntryArrayLayout)
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_primary_falls_back_to_the_backup() {
+        for (data, ss) in [(DISK1, 512), (DISK2, 4096)] {
+            let expected = disk(data, ss).read().unwrap();
+            let last_lba = (data.len() / ss) as u64 - 1;
+
+            // the header, then the first and the last sector of the array
+            for bad in [1, 2, expected.header.first_usable_lba - 1] {
+                let gpt = Disk {
+                    data,
+                    ss,
+                    bad: &[bad],
+                }
+                .read()
+                .unwrap();
+                assert!(gpt.is_backup(), "LBA {bad}");
+                assert_eq!(gpt.partitions, expected.partitions);
+            }
+
+            assert!(matches!(
+                Disk {
+                    data,
+                    ss,
+                    bad: &[1, last_lba]
+                }
+                .read(),
+                Err(Error::Unreadable(1))
+            ));
+        }
+    }
+
+    #[test]
+    fn finish_returns_the_more_descriptive_error() {
+        let ss = 512;
+        let mut data = DISK1.to_vec();
+        let last_lba = (data.len() / ss) as u64 - 1;
+        data[ss + 16] ^= 0xff;
+
+        // a damaged primary over an unreadable backup
+        assert!(matches!(
+            Disk {
+                data: &data,
+                ss,
+                bad: &[last_lba]
+            }
+            .read(),
+            Err(Error::InvalidChecksum(..))
+        ));
+
+        // an unreadable primary over an absent backup
+        let end = data.len();
+        data[end - ss..].fill(0);
+        assert!(matches!(
+            Disk {
+                data: &data,
+                ss,
+                bad: &[1]
+            }
+            .read(),
+            Err(Error::Unreadable(1))
+        ));
+
+        // a disk shorter than a sector holds no GPT
+        assert!(matches!(
+            Disk {
+                data: &[0; 100],
+                ss,
+                bad: &[]
+            }
+            .read(),
+            Err(Error::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn a_disk_shorter_than_two_sectors_is_never_asked_for_lba_1() {
+        let ss = 512;
+        assert_eq!(GPT::reader(ss, 100).unwrap().next_lba(), None);
+        assert_eq!(GPT::probe_reader(ss, 100).unwrap().next_lba(), None);
+
+        let mut reader = GPT::reader(ss, ss).unwrap();
+        assert_eq!(reader.next_lba(), Some(0));
+        reader.feed(&[0; 512]).unwrap();
+        assert_eq!(reader.next_lba(), None);
+        assert!(matches!(reader.finish(), Err(Error::InvalidSignature)));
+
+        let probe = disk(&[0; 512], ss as usize).probe().unwrap();
+        assert!(matches!(probe.primary, Err(Error::InvalidSignature)));
+        assert!(matches!(probe.backup, Err(Error::InvalidSignature)));
+    }
+
+    #[test]
+    fn the_reader_refuses_calls_out_of_sequence() {
+        let ss = 512;
+        let mut reader = GPT::reader(ss as u64, DISK1.len() as u64).unwrap();
+        assert_eq!(reader.next_lba(), Some(1));
+
+        assert!(matches!(
+            reader.feed(&DISK1[..100]),
+            Err(Error::InvalidBufferLength(100, 512))
+        ));
+        assert_eq!(reader.next_lba(), Some(1));
+
+        let mut reader = GPT::reader(ss as u64, DISK1.len() as u64).unwrap();
+        reader.feed(&DISK1[ss..2 * ss]).unwrap();
+        let mut early = GPT::reader(ss as u64, DISK1.len() as u64).unwrap();
+        early.feed(&DISK1[ss..2 * ss]).unwrap();
+        assert!(matches!(early.finish(), Err(Error::OutOfSequence)));
+
+        while let Some(lba) = reader.next_lba() {
+            let start = lba as usize * ss;
+            reader.feed(&DISK1[start..start + ss]).unwrap();
+        }
+        assert!(matches!(
+            reader.feed(&DISK1[..ss]),
+            Err(Error::OutOfSequence)
+        ));
+        assert!(matches!(reader.fail(), Err(Error::OutOfSequence)));
+        assert!(reader.finish().is_ok());
+
+        assert!(matches!(
+            GPT::reader(0, 1024),
+            Err(Error::InvalidSectorSize(0))
+        ));
+    }
+
+    #[test]
+    fn probe_reader_reports_each_copy() {
+        for (data, ss) in [(DISK1, 512), (DISK2, 4096)] {
+            let probe = disk(data, ss).probe().unwrap();
+            assert!(probe.primary.unwrap().is_primary());
+            assert!(probe.backup.unwrap().is_backup());
+
+            let probe = Disk {
+                data,
+                ss,
+                bad: &[1],
+            }
+            .probe()
+            .unwrap();
+            assert!(matches!(probe.primary, Err(Error::Unreadable(1))));
+            assert!(probe.backup.is_ok());
+
+            // a disk that has grown: the backup is found at the LBA the primary header gives
+            let mut grown = data.to_vec();
+            grown.resize(data.len() + 64 * ss, 0);
+            let probe = disk(&grown, ss).probe().unwrap();
+            let backup = probe.backup.unwrap();
+            assert_eq!(backup.header.primary_lba, (data.len() / ss) as u64 - 1);
+        }
+    }
+
+    #[test]
+    fn patch_protective_mbr_keeps_the_boot_code() {
+        for ss in [512, 4096] {
+            let gpt = GPT::new(ss as u64, 200 * ss as u64, [0xab; 16]).unwrap();
+            let mut sector = vec![0x42; ss];
+            gpt.patch_protective_mbr(&mut sector).unwrap();
+            assert!(sector[..440].iter().all(|x| *x == 0x42));
+            assert!(sector[440..446].iter().all(|x| *x == 0));
+            assert_eq!(sector[446], 0x00);
+            assert_eq!(sector[450], 0xee);
+            assert_eq!(sector[458..462], 199u32.to_le_bytes());
+            assert_eq!(sector[510..512], [0x55, 0xaa]);
+            assert!(sector[512..].iter().all(|x| *x == 0));
+
+            gpt.patch_bootable_protective_mbr(&mut sector).unwrap();
+            assert_eq!(sector[446], 0x80);
+
+            assert!(matches!(
+                gpt.patch_protective_mbr(&mut sector[..ss - 1]),
+                Err(Error::InvalidBufferLength(len, _)) if len == ss - 1
+            ));
+        }
+    }
+
+    #[test]
+    fn new_rejects_a_disk_too_small_for_a_gpt() {
+        assert!(matches!(
+            GPT::new(512, 10 * 512, [0; 16]),
+            Err(Error::DiskTooSmall)
+        ));
+        assert!(matches!(
+            GPT::new(1000, 200 * 1000, [0; 16]),
+            Err(Error::InvalidSectorSize(1000))
+        ));
+    }
+}
+
+#[cfg(all(doctest, feature = "std"))]
 mod test_readme {
     // for Rust < 1.54
     // https://blog.guillaume-gomez.fr/articles/2021-08-03+Improvements+for+%23%5Bdoc%5D+attributes+in+Rust
