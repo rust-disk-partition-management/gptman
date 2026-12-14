@@ -492,10 +492,9 @@ impl GPTHeader {
             return Err(Error::InvalidPartitionEntryArrayLayout);
         }
 
-        let array_sectors = div_ceil(
-            u64::from(self.number_of_partition_entries) * u64::from(self.size_of_partition_entry),
-            sector_size,
-        );
+        let array_sectors = (u64::from(self.number_of_partition_entries)
+            * u64::from(self.size_of_partition_entry))
+        .div_ceil(sector_size);
         let start = self.partition_entry_lba;
         let end = start
             .checked_add(array_sectors)
@@ -522,7 +521,7 @@ impl GPTHeader {
         sector_size: u64,
         partitions: &[GPTPartitionEntry],
     ) -> Result<[(u64, Vec<u8>); 2]> {
-        // NOTE: a sector size of zero would divide by zero in the padding below, and one
+        // NOTE: a sector size of zero would divide by zero in `next_multiple_of` below, and one
         //       smaller than the header would truncate it, and the caller of a raw
         //       `GPTHeader::write_into` is free to pass either.
         let sector_size_bytes = check_sector_size(sector_size)?;
@@ -533,11 +532,7 @@ impl GPTHeader {
         for partition in &partitions[..self.number_of_partition_entries as usize] {
             entries.extend_from_slice(&partition.to_bytes());
         }
-        // NOTE: the cast back to `usize` cannot truncate: padding adds less than one sector.
-        entries.resize(
-            div_ceil(entries.len() as u64, sector_size) as usize * sector_size_bytes,
-            0,
-        );
+        entries.resize(entries.len().next_multiple_of(sector_size_bytes), 0);
 
         let mut header = self.to_bytes().to_vec();
         header.resize(sector_size_bytes, 0);
@@ -636,10 +631,9 @@ impl GPTHeader {
         S: Seek + ?Sized,
     {
         check_sector_size(sector_size)?;
-        let array_sectors = div_ceil(
-            u64::from(self.number_of_partition_entries) * u64::from(self.size_of_partition_entry),
-            sector_size,
-        );
+        let array_sectors = (u64::from(self.number_of_partition_entries)
+            * u64::from(self.size_of_partition_entry))
+        .div_ceil(sector_size);
         let len = seeker.seek(SeekFrom::End(0))? / sector_size;
 
         let layout = self.layout(len, array_sectors)?;
@@ -711,19 +705,6 @@ impl GPTHeader {
     /// and the `backup_lba` is the LBA of the primary copy.
     pub fn is_backup(&self) -> bool {
         !self.is_primary()
-    }
-}
-
-// `u64::div_ceil` and `u64::checked_next_multiple_of` need Rust 1.73, above the MSRV, so these
-// helpers stand in for them. They keep the same results, including `None` on overflow.
-fn div_ceil(a: u64, b: u64) -> u64 {
-    a / b + u64::from(a % b != 0)
-}
-
-fn checked_next_multiple_of(a: u64, b: u64) -> Option<u64> {
-    match a.checked_rem(b)? {
-        0 => Some(a),
-        rem => a.checked_add(b - rem),
     }
 }
 
@@ -1480,7 +1461,7 @@ impl GPT {
             .header
             .last_usable_lba
             .checked_add(1)
-            .map_or(false, |end| first_available > end)
+            .is_some_and(|end| first_available > end)
         {
             return Err(Error::InvalidPartitionBoundaries);
         }
@@ -1736,7 +1717,7 @@ impl GPT {
 
         free.into_iter()
             .filter_map(|(i, l)| {
-                let start = checked_next_multiple_of(i, self.align)?;
+                let start = i.checked_next_multiple_of(self.align)?;
                 Some((start, l.saturating_sub(start - i)))
             })
             .filter(|(_, l)| *l > 0)
@@ -2019,7 +2000,7 @@ impl GPT {
             .max(self.header.backup_lba)
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        let layout = self.header.layout(len, div_ceil(size, self.sector_size))?;
+        let layout = self.header.layout(len, size.div_ceil(self.sector_size))?;
         let (_, first_usable_lba, last_usable_lba) = layout;
 
         if self.partitions.iter().any(|x| {
@@ -2466,7 +2447,7 @@ mod test {
     impl Read for Faulty {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if self.refuse_reads.contains(&self.cur.position()) {
-                return Err(io::Error::new(io::ErrorKind::Other, "read refused"));
+                return Err(io::Error::other("read refused"));
             }
             self.cur.read(buf)
         }
@@ -2475,10 +2456,7 @@ mod test {
     impl Seek for Faulty {
         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
             if self.refuse_seek_end && matches!(pos, SeekFrom::End(_)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "seek from the end refused",
-                ));
+                return Err(io::Error::other("seek from the end refused"));
             }
             self.cur.seek(pos)
         }
@@ -3166,7 +3144,7 @@ mod test {
 
         let data = cur.into_inner();
         let len: usize = 130 * 128;
-        let padded = div_ceil(len as u64, ss) as usize * ss as usize;
+        let padded = len.next_multiple_of(ss as usize);
         assert!(
             padded > len,
             "the array has to have a padded tail to test it"
@@ -3211,9 +3189,7 @@ mod test {
             // the copy that has been read is not touched if the first barrier fails
             let mut rec = Recorder::new(fs::read(path).unwrap());
             let err = gpt
-                .write_into_with_barrier(&mut rec, |_| {
-                    Err(io::Error::new(io::ErrorKind::Other, "barrier"))
-                })
+                .write_into_with_barrier(&mut rec, |_| Err(io::Error::other("barrier")))
                 .unwrap_err();
             assert!(matches!(err, Error::Io(_)));
             assert_eq!(rec.ops.len(), 2);
@@ -4476,7 +4452,7 @@ mod test {
             // NOTE: `new_from` describes 128 entries by default, so the disk has to be large
             //       enough for those before the count is changed to the one under test: the
             //       protective MBR, two headers, two arrays and one usable sector.
-            let sectors = 4 + 2 * div_ceil(16384, ss) as usize;
+            let sectors = 4 + 2 * 16384_u64.div_ceil(ss) as usize;
             let mut header = GPTHeader::new_from(
                 &mut io::Cursor::new(vec![0; ss as usize * sectors]),
                 ss,
@@ -4490,7 +4466,7 @@ mod test {
 
             // Lay the entries out the way a disk holds them: the header in sector 1, the array
             // from sector 2, everything padded to whole sectors.
-            let array_sectors = div_ceil(u64::from(count) * 128, ss) as usize;
+            let array_sectors = (u64::from(count) * 128).div_ceil(ss) as usize;
             let mut disk = vec![0u8; ss as usize * (2 + array_sectors)];
             disk[ss as usize..ss as usize + 92].copy_from_slice(&header.to_bytes());
             for (i, entry) in entries.iter().enumerate() {

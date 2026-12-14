@@ -20,7 +20,7 @@ Breaking changes:
 
 Changed:
 
-- Lower the MSRV to 1.69 (#166)
+- Lower the MSRV to 1.75 (#166)
 - `GPTHeader::read_partitions` seeks once and reads the partition entry array a sector at a time, instead of seeking and reading once per entry as it did in v3.1.1. Peak heap is 19 984 bytes for `GPT::read_from` on a 128-entry table, against 19 624 in v3.1.1 (#149)
 - `GPTHeader::read_from` rejects a partition entry size other than 128 and an array larger than 16 MiB (#149)
 - Remove the `thiserror` dependency; `Error` and `BlockError` implement `core::fmt::Display` and `std::error::Error` by hand, with the same messages and sources (#149)
